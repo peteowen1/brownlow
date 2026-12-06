@@ -13,7 +13,7 @@ devtools::load_all()
 
 ## Configuration ----
 # Set TARGET_SEASON each year; the form path and output filename follow from it.
-TARGET_SEASON <- 2026
+TARGET_SEASON <- as.integer(Sys.getenv("BROWNLOW_SEASON", unset = format(Sys.Date(), "%Y")))
 MODEL_NAME <- "InTheGame"
 submission_file <- sprintf("data/Brownlow_Medal_Datathon_%d_Submission_Form.csv", TARGET_SEASON)
 

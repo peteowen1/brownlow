@@ -97,3 +97,56 @@ publish_predictions_history <- function(predictions,
   }
   invisible(path)
 }
+
+#' Format Brownlow Simulation Summary for Dated Predictions History
+#'
+#' Converts a player-level simulation summary (from `simulate_counts_vectorised()`
+#' or `analyze_and_save_results()`) into the `(event, market, selection, probability)`
+#' long table accepted by [publish_predictions_history()].
+#'
+#' @param summary_df Data frame with `player_name` and at least `win_probability`
+#'   (or `avg_win_probability` in 0-100 percent). Optional `top_5_probability`,
+#'   `top_10_probability`, `mean_votes`, and `team` columns are preserved.
+#' @param season Integer AFL season year (e.g., `2026L` or `2027L`).
+#' @return Tibble ready for [publish_predictions_history()].
+#' @export
+format_brownlow_history <- function(summary_df, season = as.integer(format(Sys.Date(), "%Y"))) {
+  stopifnot(is.data.frame(summary_df), "player_name" %in% names(summary_df))
+  event_lbl <- sprintf("%d AFL Brownlow Medal", as.integer(season))
+
+  norm_prob <- function(v) {
+    v <- as.numeric(v)
+    if (length(v) > 0L && max(v, na.rm = TRUE) > 1.0001) v <- v / 100
+    pmin(1, pmax(0, v))
+  }
+
+  win_col <- intersect(c("win_probability", "avg_win_probability"), names(summary_df))[1L]
+  if (is.na(win_col)) stop("summary_df must contain win_probability or avg_win_probability")
+
+  rows <- list(
+    tibble::tibble(
+      event = event_lbl,
+      market = "Winner",
+      selection = as.character(summary_df$player_name),
+      team = if ("team" %in% names(summary_df)) as.character(summary_df$team) else NA_character_,
+      probability = norm_prob(summary_df[[win_col]]),
+      expected_votes = if ("mean_votes" %in% names(summary_df)) as.numeric(summary_df$mean_votes) else NA_real_
+    )
+  )
+
+  for (pair in list(c("top_5_probability", "Top 5"), c("top_10_probability", "Top 10"))) {
+    if (pair[1L] %in% names(summary_df)) {
+      rows[[length(rows) + 1L]] <- tibble::tibble(
+        event = event_lbl,
+        market = pair[2L],
+        selection = as.character(summary_df$player_name),
+        team = if ("team" %in% names(summary_df)) as.character(summary_df$team) else NA_character_,
+        probability = norm_prob(summary_df[[pair[1L]]]),
+        expected_votes = if ("mean_votes" %in% names(summary_df)) as.numeric(summary_df$mean_votes) else NA_real_
+      )
+    }
+  }
+
+  dplyr::bind_rows(rows) |>
+    dplyr::filter(!is.na(probability))
+}

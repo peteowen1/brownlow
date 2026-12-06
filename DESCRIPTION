@@ -4,8 +4,7 @@ Title: Brownlow Medal Prediction Models
 Version: 0.2.15
 Authors@R: c(
     person(
-      "Your", "Name",
-      email = "your.email@example.com",
+      "Pete", "Owen",
       role = c("aut", "cre")
     )
   )
