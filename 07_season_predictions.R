@@ -5,8 +5,8 @@
 # Setup ####
 
 ## Configuration parameters ----
-target_season <- 2026         # Season to generate predictions for
-prediction_type <- ifelse(target_season < 2025, 'historical', "future")    # "future" for upcoming seasons, "historical" for past seasons
+target_season <- as.integer(Sys.getenv("BROWNLOW_SEASON", unset = format(Sys.Date(), "%Y")))
+prediction_type <- ifelse(target_season < as.integer(format(Sys.Date(), "%Y")), "historical", "future")
 
 ## Load required libraries ----
 library(dplyr)

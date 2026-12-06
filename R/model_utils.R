@@ -19,7 +19,7 @@
 prepare_modeling_data <- function(features,
                                   target_col = "brownlow_votes",
                                   test_seasons = NULL,
-                                  holdout_seasons = c(2025),
+                                  holdout_seasons = c(as.integer(format(Sys.Date(), "%Y"))),
                                   remove_zero_votes = FALSE) {
 
   # Remove rows with missing target
@@ -62,8 +62,12 @@ prepare_modeling_data <- function(features,
   exclude_cols <- c("date", "player_name", "match_id", target_col, "season")
   feature_cols <- setdiff(numeric_cols, exclude_cols)
 
-  message(sprintf("Training data: %d observations (seasons 2015-2022)", nrow(train_data)))
-  message(sprintf("Test data: %d observations (seasons 2023-2024)", nrow(test_data)))
+  train_seasons <- sort(unique(train_data$season))
+  message(sprintf("Training data: %d observations (seasons %s)",
+                  nrow(train_data),
+                  if (length(train_seasons)) paste0(min(train_seasons), "-", max(train_seasons)) else "none"))
+  message(sprintf("Test data: %d observations (seasons: %s)",
+                  nrow(test_data), paste(test_seasons, collapse = ", ")))
   if (nrow(holdout_data) > 0) {
     message(sprintf("Holdout data: %d observations (seasons: %s)",
                     nrow(holdout_data), paste(holdout_seasons, collapse = ", ")))
@@ -101,7 +105,7 @@ prepare_modeling_data <- function(features,
 prepare_full_training_data <- function(features,
                                       target_col = "brownlow_votes",
                                       test_seasons = NULL,
-                                      holdout_seasons = c(2026),
+                                      holdout_seasons = c(as.integer(format(Sys.Date(), "%Y"))),
                                       remove_zero_votes = FALSE) {
   # test_seasons was referenced in the body but never declared as a parameter,
   # so this either errored or silently picked up a global of the same name.
