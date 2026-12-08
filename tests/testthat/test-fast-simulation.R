@@ -22,6 +22,30 @@ test_that("prepare_season_sim and simulate_counts_vectorised conserve 6 votes pe
   expect_equal(rownames(t1)[which.max(rowMeans(t1))], "Player1_A")
 })
 
+test_that("hierarchical season_re_sd widens season-total dispersion while conserving 6 votes/match", {
+  n_m <- 20L
+  sim_df <- tibble::tibble(
+    match_id = rep(paste0("m", seq_len(n_m)), each = 6L),
+    player_name = rep(paste0("Player", 1:6), times = n_m),
+    team = rep(c("A", "A", "A", "B", "B", "B"), times = n_m),
+    ensemble_prob_0 = rep(c(0.40, 0.55, 0.70, 0.80, 0.90, 0.95), times = n_m),
+    ensemble_prob_1 = rep(c(0.15, 0.15, 0.12, 0.10, 0.05, 0.03), times = n_m),
+    ensemble_prob_2 = rep(c(0.20, 0.15, 0.10, 0.06, 0.03, 0.01), times = n_m),
+    ensemble_prob_3 = rep(c(0.25, 0.15, 0.08, 0.04, 0.02, 0.01), times = n_m)
+  )
+  prep <- prepare_season_sim(sim_df, prob_prefix = "ensemble_prob_")
+
+  t_ind <- simulate_counts_vectorised(prep, n_sims = 600L, seed = 42L, season_re_sd = 0)
+  t_re1 <- simulate_counts_vectorised(prep, n_sims = 600L, seed = 42L, season_re_sd = 0.41)
+  t_re2 <- simulate_counts_vectorised(prep, n_sims = 600L, seed = 42L, season_re_sd = 0.41)
+
+  expect_identical(t_re1, t_re2)
+  expect_true(all(colSums(t_re1) == 6L * n_m))
+  # Season random effect must strictly widen top-star vote total SD vs independent-match draws
+  expect_gt(stats::sd(t_re1["Player1_A", ]), stats::sd(t_ind["Player1_A", ]))
+  expect_error(simulate_counts_vectorised(prep, n_sims = 10L, season_re_sd = -0.1), "non-negative")
+})
+
 test_that("format_brownlow_history feeds publish_predictions_history cleanly", {
   skip_if_not_installed("arrow")
   d <- tempfile("bh_hist_")
