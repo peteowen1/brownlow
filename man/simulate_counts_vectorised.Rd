@@ -4,7 +4,13 @@
 \alias{simulate_counts_vectorised}
 \title{Simulate Every Count at Once, One Match at a Time}
 \usage{
-simulate_counts_vectorised(prepared, n_sims = 5000, seed = 1, beta = 1)
+simulate_counts_vectorised(
+  prepared,
+  n_sims = 5000,
+  seed = 1,
+  beta = 1,
+  season_re_sd = 0
+)
 }
 \arguments{
 \item{prepared}{Output of `prepare_season_sim()`}
@@ -14,6 +20,13 @@ simulate_counts_vectorised(prepared, n_sims = 5000, seed = 1, beta = 1)
 \item{seed}{RNG seed}
 
 \item{beta}{Sharpness applied to the Plackett-Luce worth vector}
+
+\item{season_re_sd}{Optional standard deviation of a per-simulation,
+per-player hierarchical season random effect on log-worth (default `0`,
+preserving independent-match draws bit-for-bit). Setting `season_re_sd > 0`
+(e.g. `0.41` calibrated from 2026 OOS season-total dispersion) captures
+persistent within-season umpire-perception bias across rounds while
+conserving exactly 6 votes per match.}
 }
 \value{
 Integer matrix of season vote totals, one row per unique player

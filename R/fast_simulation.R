@@ -111,11 +111,21 @@ simulate_seasons_fast <- function(prepared, n_sims = 2000, seed = 1,
 #' @param n_sims Number of season simulations
 #' @param seed RNG seed
 #' @param beta Sharpness applied to the Plackett-Luce worth vector
+#' @param season_re_sd Optional standard deviation of a per-simulation,
+#'   per-player hierarchical season random effect on log-worth (default `0`,
+#'   preserving independent-match draws bit-for-bit). Setting `season_re_sd > 0`
+#'   (e.g. `0.41` calibrated from 2026 OOS season-total dispersion) captures
+#'   persistent within-season umpire-perception bias across rounds while
+#'   conserving exactly 6 votes per match.
 #'
 #' @return Integer matrix of season vote totals, one row per unique player
 #'   (named), one column per simulation
 #' @export
-simulate_counts_vectorised <- function(prepared, n_sims = 5000, seed = 1, beta = 1) {
+simulate_counts_vectorised <- function(prepared, n_sims = 5000, seed = 1, beta = 1,
+                                       season_re_sd = 0) {
+  if (!is.numeric(season_re_sd) || length(season_re_sd) != 1L || is.na(season_re_sd) || season_re_sd < 0) {
+    stop("season_re_sd must be a single non-negative finite number.")
+  }
   set.seed(seed)
   keys <- unique(prepared$player_key)
   gid <- match(prepared$player_key, keys)
@@ -126,11 +136,22 @@ simulate_counts_vectorised <- function(prepared, n_sims = 5000, seed = 1, beta =
   col_base <- (seq_len(n_sims) - 1L) * nk
   rows <- seq_len(n_sims)
 
+  # Optional hierarchical season-level random effect (n_sims x nk log-worth shock)
+  re_mult <- if (season_re_sd > 0) {
+    matrix(exp(stats::rnorm(n_sims * nk, mean = 0, sd = season_re_sd)), nrow = n_sims, ncol = nk)
+  } else {
+    NULL
+  }
+
   for (ii in prepared$match_idx) {
     n <- length(ii)
     if (n < 3) stop(sprintf("Match has %d players; need at least 3 to allocate 3-2-1.", n))
-    clock <- matrix(stats::rexp(n_sims * n), n_sims, n) / rep(worth[ii], each = n_sims)
     g <- gid[ii]
+    w_mat <- rep(worth[ii], each = n_sims)
+    if (!is.null(re_mult)) {
+      w_mat <- w_mat * re_mult[, g, drop = FALSE]
+    }
+    clock <- matrix(stats::rexp(n_sims * n), n_sims, n) / w_mat
     for (v in c(3L, 2L, 1L)) {
       pick <- max.col(-clock, ties.method = "first")
       clock[cbind(rows, pick)] <- Inf

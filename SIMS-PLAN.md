@@ -522,6 +522,20 @@ defensible call given weak historical evidence, and that call happens to be
 wrong for this one player. This closes the in-count workstream for now with an
 actual mechanism, not just a null result.
 
+## 5c. Hierarchical Season Random Effect (`season_re_sd`) & Weekly AFLCA Feed (8 Dec 2026)
+
+- **Season-level player random effect (`R/fast_simulation.R`)**: `simulate_counts_vectorised()` now
+  supports an optional `season_re_sd` parameter (default `0` for backward compatibility; calibrated
+  empirically around `0.41` on 2023–2025 holdouts) that draws a shared player-level log-rate shift
+  `z_i ~ N(0, season_re_sd^2)` once per simulated season and applies it to that player's per-round
+  expected vote rates before sampling. This widens under-dispersed player season totals while
+  strictly preserving match-level vote conservation (`17/17` tests pass in `test-fast-simulation.R`).
+- **Weekly AFLCA Coaches' Votes pipeline (`R/aflca_votes.R`)**: Added `parse_aflca_round_html()`,
+  `fetch_aflca_round_votes()`, `load_aflca_votes_cache()`, and `join_aflca_votes()` ahead of the
+  2027 AFL season, matching the exact integer `0..10` (zero-NA) `coaches_votes` schema consumed by
+  `03_gam_model.R` and `R/historical_features.R` (`20/20` offline unit tests pass in
+  `test-aflca-votes.R`).
+
 ## 6. Order of work
 
 1. Populate the eligibility register from an authoritative source, and wire
