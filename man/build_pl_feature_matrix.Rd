@@ -4,7 +4,11 @@
 \alias{build_pl_feature_matrix}
 \title{Build Within-Match Plackett-Luce Feature Matrix}
 \usage{
-build_pl_feature_matrix(data, feature_names = NULL)
+build_pl_feature_matrix(
+  data,
+  feature_names = NULL,
+  include_star_prominence = FALSE
+)
 }
 \arguments{
 \item{data}{Data frame containing `match_id` and match/prior stat columns
@@ -12,6 +16,11 @@ build_pl_feature_matrix(data, feature_names = NULL)
 
 \item{feature_names}{Optional character vector of expected output column
 names (used at prediction time to enforce identical column order).}
+
+\item{include_star_prominence}{Logical; if `TRUE`, appends the 20 causal
+star-prominence, recency-decayed prior halo, within-team star rank, and
+winning-team interaction features (`PL-v2`). Default `FALSE` preserves
+backward compatibility with the 43-feature `PL-Rich` schema.}
 }
 \value{
 Numeric matrix with `nrow(data)` rows and named feature columns,
@@ -20,6 +29,8 @@ Numeric matrix with `nrow(data)` rows and named feature columns,
 \description{
 Constructs a strictly leak-free design matrix of match-relative z-scores,
 leader gaps, inverse within-match ranks, nonlinear AFLCA coaches' votes
-transforms, and prior-season career vote summaries for the Within-Match
-Plackett-Luce conditional logit model.
+transforms, prior-season career vote summaries, and (when
+`include_star_prominence = TRUE`) strictly causal current-season-to-date
+star prominence and prior-halo features for the Within-Match Plackett-Luce
+conditional logit model.
 }

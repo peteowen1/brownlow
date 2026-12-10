@@ -114,9 +114,10 @@ simulate_seasons_fast <- function(prepared, n_sims = 2000, seed = 1,
 #' @param season_re_sd Optional standard deviation of a per-simulation,
 #'   per-player hierarchical season random effect on log-worth (default `0`,
 #'   preserving independent-match draws bit-for-bit). Setting `season_re_sd > 0`
-#'   (e.g. `0.41` calibrated from 2026 OOS season-total dispersion) captures
-#'   persistent within-season umpire-perception bias across rounds while
-#'   conserving exactly 6 votes per match.
+#'   (e.g. `0.35` calibrated strictly on 2021-2025 nested walk-forward CV
+#'   season-total dispersion where empirical/simulated SD ratio is ~0.99)
+#'   captures persistent within-season umpire-perception bias across rounds
+#'   while conserving exactly 6 votes per match.
 #'
 #' @return Integer matrix of season vote totals, one row per unique player
 #'   (named), one column per simulation

@@ -21,7 +21,7 @@
 #' finite value truncates the field to the k highest-worth players, which is
 #' faster but loses tail mass that must then be renormalised away. Cost is
 #' O(k^2 * n) with k = min(top_k, n); a full 2,154-match season takes a few
-#' seconds exactly, so truncation is rarely worth the approximation.
+#' seconds with `top_k = 12L`.
 #'
 #' @param v Numeric vector of non-negative worths, one per player
 #' @param top_k Players ranked into the exact calculation
@@ -122,22 +122,206 @@ pl_prob_matrix <- function(score, match_ids, beta = 1, top_k = Inf) {
   out
 }
 
+#' Add Strictly Causal Star-Prominence & Prior-Halo Features for Plackett-Luce
+#'
+#' Computes leak-free current-season-to-date star prominence (strictly prior
+#' rounds within the same season, never seeing the current or future rounds)
+#' blended via Empirical Bayes with recency-decayed prior-season AFLCA and
+#' Brownlow rates (`decay = 0.65` per season gap), plus within-team and
+#' within-match star prominence ranks.
+#'
+#' Zero target leakage: `brownlow_votes` from the current season `S` is NEVER
+#' used to construct any feature for season `S`; only completed seasons `< S`
+#' contribute to `prior_dec_bv_pg`, `prior_halo_bv_vs_cv`, and `prev1_bv_pg`.
+#'
+#' @param data Data frame with at least `match_id`. When `player_name`,
+#'   `season`, and `date` (or `match_round`) are present, computes full
+#'   causal season-to-date and prior-season summaries; otherwise fills zeros.
+#' @param prior_decay Geometric decay weight per prior-season gap (default `0.65`).
+#' @param holdout_seasons Optional integer vector of seasons whose `brownlow_votes`
+#'   must be masked to zero even if populated (extra defence-in-depth).
+#'
+#' @return `data` with causal star-prominence columns appended.
+#' @export
+add_pl_star_prominence_features <- function(data,
+                                            prior_decay = 0.65,
+                                            holdout_seasons = NULL) {
+  df <- as.data.frame(data)
+  n <- nrow(df)
+  out_cols <- c(
+    "prior_dec_bv_pg", "prior_dec_cv_pg", "prior_halo_bv_vs_cv", "prev1_bv_pg",
+    "szn_games_prior", "std_cv_eb", "std_cv_sum_log",
+    "std_sc_pg", "std_disp_pg", "std_cl_pg",
+    "team_star_rank_inv", "match_star_rank_inv"
+  )
+  if (n == 0L) {
+    for (cc in out_cols) df[[cc]] <- numeric(0)
+    return(df)
+  }
+
+  get_num <- function(col, default_val = 0) {
+    if (!col %in% names(df)) return(rep(default_val, n))
+    v <- suppressWarnings(as.numeric(df[[col]]))
+    v[!is.finite(v)] <- default_val
+    v
+  }
+
+  cv_num   <- get_num("coaches_votes", 0)
+  sc_num   <- get_num("supercoach_score", 0)
+  disp_num <- get_num("disposals", 0)
+  cl_num   <- get_num("clearances", 0)
+  bv_num   <- get_num("brownlow_votes", 0)
+
+  has_id <- all(c("player_name", "season") %in% names(df))
+  if (!has_id) {
+    for (cc in out_cols) {
+      if (!cc %in% names(df)) df[[cc]] <- numeric(n)
+    }
+    return(df)
+  }
+
+  p_chr <- as.character(df$player_name)
+  s_int <- as.integer(df$season)
+  if (!is.null(holdout_seasons)) {
+    bv_num[s_int %in% as.integer(holdout_seasons)] <- 0
+  }
+
+  # Ordering key within (season, player_name): date if present, else match_round, else row order
+  ord_key <- if ("date" %in% names(df)) {
+    as.numeric(as.Date(df$date))
+  } else if ("match_round" %in% names(df)) {
+    suppressWarnings(as.numeric(df$match_round))
+  } else {
+    seq_len(n)
+  }
+  ord_key[!is.finite(ord_key)] <- seq_len(n)[!is.finite(ord_key)]
+
+  # 1. Strictly prior-season recency-decayed Brownlow & AFLCA summaries
+  ps_key <- paste(p_chr, s_int, sep = "\r")
+  ps_split <- split(seq_len(n), ps_key)
+  ps_names <- names(ps_split)
+  ps_parts <- strsplit(ps_names, "\r", fixed = TRUE)
+  ps_player <- vapply(ps_parts, `[`, character(1), 1L)
+  ps_season <- as.integer(vapply(ps_parts, `[`, character(1), 2L))
+  ps_ng <- lengths(ps_split)
+  ps_cv <- vapply(ps_split, function(ii) sum(cv_num[ii]), numeric(1))
+  ps_bv <- vapply(ps_split, function(ii) sum(bv_num[ii]), numeric(1))
+
+  n_ps <- length(ps_names)
+  dec_bv <- numeric(n_ps); dec_cv <- numeric(n_ps); dec_g <- numeric(n_ps)
+  prev1_bv <- numeric(n_ps); prev1_g <- numeric(n_ps)
+
+  for (p_idx in split(seq_len(n_ps), ps_player)) {
+    if (length(p_idx) <= 1L) next
+    p_idx <- p_idx[order(ps_season[p_idx])]
+    for (k in 2:length(p_idx)) {
+      cur <- p_idx[k]
+      prv <- p_idx[seq_len(k - 1L)]
+      gap <- ps_season[cur] - ps_season[prv]
+      wt <- prior_decay^(gap - 1)
+      dec_bv[cur] <- sum(wt * ps_bv[prv])
+      dec_cv[cur] <- sum(wt * ps_cv[prv])
+      dec_g[cur]  <- sum(wt * ps_ng[prv])
+      if (gap[length(gap)] == 1L) {
+        prev1_bv[cur] <- ps_bv[prv[length(prv)]]
+        prev1_g[cur]  <- ps_ng[prv[length(prv)]]
+      }
+    }
+  }
+
+  ps_prior_dec_bv <- ifelse(dec_g > 0, dec_bv / (dec_g + 6), 0)
+  ps_prior_dec_cv <- ifelse(dec_g > 0, dec_cv / (dec_g + 6), 0)
+  ps_prior_halo   <- (dec_bv - 0.19 * dec_cv) / (dec_g + 15)
+  ps_prev1_bv_pg  <- ifelse(prev1_g > 0, prev1_bv / (prev1_g + 4), 0)
+
+  row_ps_idx <- match(ps_key, ps_names)
+  prior_dec_bv_pg     <- ps_prior_dec_bv[row_ps_idx]
+  prior_dec_cv_pg     <- ps_prior_dec_cv[row_ps_idx]
+  prior_halo_bv_vs_cv <- ps_prior_halo[row_ps_idx]
+  prev1_bv_pg         <- ps_prev1_bv_pg[row_ps_idx]
+
+  # 2. Strictly prior-rounds-in-current-season cumulative totals (excluding current match!)
+  szn_games_prior <- numeric(n)
+  szn_cv_prior    <- numeric(n)
+  szn_sc_prior    <- numeric(n)
+  szn_disp_prior  <- numeric(n)
+  szn_cl_prior    <- numeric(n)
+
+  for (ii in ps_split) {
+    if (length(ii) <= 1L) next
+    ii <- ii[order(ord_key[ii])]
+    m <- length(ii)
+    szn_games_prior[ii] <- seq_len(m) - 1L
+    szn_cv_prior[ii]    <- c(0, cumsum(cv_num[ii[-m]]))
+    szn_sc_prior[ii]    <- c(0, cumsum(sc_num[ii[-m]]))
+    szn_disp_prior[ii]  <- c(0, cumsum(disp_num[ii[-m]]))
+    szn_cl_prior[ii]    <- c(0, cumsum(cl_num[ii[-m]]))
+  }
+
+  std_cv_eb      <- (szn_cv_prior + 5 * prior_dec_cv_pg) / (szn_games_prior + 5)
+  std_cv_sum_log <- log1p(pmax(0, szn_cv_prior))
+  std_sc_pg      <- ifelse(szn_games_prior > 0, szn_sc_prior / szn_games_prior, 75)
+  std_disp_pg    <- ifelse(szn_games_prior > 0, szn_disp_prior / szn_games_prior, 15)
+  std_cl_pg      <- ifelse(szn_games_prior > 0, szn_cl_prior / szn_games_prior, 2)
+
+  # 3. Within-match and within-team star-prominence inverse ranks
+  match_star_rank_inv <- numeric(n)
+  for (ii in split(seq_len(n), df$match_id)) {
+    match_star_rank_inv[ii] <- 1 / rank(-std_cv_eb[ii], ties.method = "average")
+  }
+
+  team_col <- if ("team" %in% names(df)) {
+    as.character(df$team)
+  } else if ("player_team" %in% names(df)) {
+    as.character(df$player_team)
+  } else {
+    rep("ALL", n)
+  }
+  team_star_rank_inv <- numeric(n)
+  mt_key <- paste(df$match_id, team_col, sep = "\r")
+  for (ii in split(seq_len(n), mt_key)) {
+    team_star_rank_inv[ii] <- 1 / rank(-std_cv_eb[ii], ties.method = "average")
+  }
+
+  df$prior_dec_bv_pg     <- prior_dec_bv_pg
+  df$prior_dec_cv_pg     <- prior_dec_cv_pg
+  df$prior_halo_bv_vs_cv <- prior_halo_bv_vs_cv
+  df$prev1_bv_pg         <- prev1_bv_pg
+  df$szn_games_prior     <- szn_games_prior
+  df$std_cv_eb           <- std_cv_eb
+  df$std_cv_sum_log      <- std_cv_sum_log
+  df$std_sc_pg           <- std_sc_pg
+  df$std_disp_pg         <- std_disp_pg
+  df$std_cl_pg           <- std_cl_pg
+  df$team_star_rank_inv  <- team_star_rank_inv
+  df$match_star_rank_inv <- match_star_rank_inv
+  df
+}
+
 #' Build Within-Match Plackett-Luce Feature Matrix
 #'
 #' Constructs a strictly leak-free design matrix of match-relative z-scores,
 #' leader gaps, inverse within-match ranks, nonlinear AFLCA coaches' votes
-#' transforms, and prior-season career vote summaries for the Within-Match
-#' Plackett-Luce conditional logit model.
+#' transforms, prior-season career vote summaries, and (when
+#' `include_star_prominence = TRUE`) strictly causal current-season-to-date
+#' star prominence and prior-halo features for the Within-Match Plackett-Luce
+#' conditional logit model.
 #'
 #' @param data Data frame containing `match_id` and match/prior stat columns
 #'   (as produced by `02_base_feature_engineering.R`).
 #' @param feature_names Optional character vector of expected output column
 #'   names (used at prediction time to enforce identical column order).
+#' @param include_star_prominence Logical; if `TRUE`, appends the 20 causal
+#'   star-prominence, recency-decayed prior halo, within-team star rank, and
+#'   winning-team interaction features (`PL-v2`). Default `FALSE` preserves
+#'   backward compatibility with the 43-feature `PL-Rich` schema.
 #'
 #' @return Numeric matrix with `nrow(data)` rows and named feature columns,
 #'   guaranteed free of `NA`/`NaN`/`Inf`.
 #' @export
-build_pl_feature_matrix <- function(data, feature_names = NULL) {
+build_pl_feature_matrix <- function(data,
+                                    feature_names = NULL,
+                                    include_star_prominence = FALSE) {
   if (!"match_id" %in% names(data)) {
     stop("build_pl_feature_matrix: data must contain a match_id column.")
   }
@@ -146,6 +330,10 @@ build_pl_feature_matrix <- function(data, feature_names = NULL) {
     cols <- if (!is.null(feature_names)) feature_names else character(0)
     return(matrix(numeric(0), nrow = 0L, ncol = length(cols),
                   dimnames = list(NULL, cols)))
+  }
+
+  if (isTRUE(include_star_prominence) && !"std_cv_eb" %in% names(data)) {
+    data <- add_pl_star_prominence_features(data)
   }
 
   get_num <- function(col) {
@@ -249,6 +437,31 @@ build_pl_feature_matrix <- function(data, feature_names = NULL) {
   cols[["won_x_sc_mz"]] <- team_won * cols[["supercoach_score_mz"]]
   cols[["won_x_cv"]]    <- team_won * cv_share
 
+  if (isTRUE(include_star_prominence)) {
+    p_dec_bv <- get_num("prior_dec_bv_pg")
+    s_cv_eb  <- get_num("std_cv_eb")
+    cols[["prior_dec_bv_pg"]]     <- p_dec_bv
+    cols[["prior_dec_cv_pg"]]     <- get_num("prior_dec_cv_pg")
+    cols[["prior_halo_bv_vs_cv"]] <- get_num("prior_halo_bv_vs_cv")
+    cols[["prev1_bv_pg"]]         <- get_num("prev1_bv_pg")
+    cols[["prior_dec_bv_mz"]]     <- mz_vec(p_dec_bv)
+    cols[["won_x_prior_bv"]]      <- team_won * p_dec_bv
+    cols[["std_cv_eb"]]           <- s_cv_eb
+    cols[["std_cv_eb_sq"]]        <- s_cv_eb^2
+    cols[["std_cv_eb_mz"]]        <- mz_vec(s_cv_eb)
+    cols[["std_cv_eb_log"]]       <- log1p(pmax(0, s_cv_eb))
+    cols[["std_cv_sum_log"]]      <- get_num("std_cv_sum_log")
+    cols[["std_sc_pg_mz"]]        <- mz_vec(get_num("std_sc_pg"))
+    cols[["std_disp_pg_mz"]]      <- mz_vec(get_num("std_disp_pg"))
+    cols[["std_cl_pg_mz"]]        <- mz_vec(get_num("std_cl_pg"))
+    cols[["team_star_rank_inv"]]  <- get_num("team_star_rank_inv")
+    cols[["match_star_rank_inv"]] <- get_num("match_star_rank_inv")
+    cols[["won_x_std_cv_eb"]]     <- team_won * s_cv_eb
+    cols[["cv_x_std_cv_eb"]]      <- cv_num * s_cv_eb
+    cols[["is_midfielder"]]       <- get_num("is_midfielder")
+    cols[["is_back"]]             <- get_num("is_back")
+  }
+
   if (!is.null(feature_names)) {
     for (fn in feature_names) {
       if (is.null(cols[[fn]])) cols[[fn]] <- numeric(n)
@@ -263,72 +476,104 @@ build_pl_feature_matrix <- function(data, feature_names = NULL) {
 
 #' Fit Within-Match Plackett-Luce Conditional Logit with L2 Regularisation
 #'
-#' Minimises the exact sequential 3-2-1 Plackett-Luce negative log-likelihood
-#' across all valid matches (automatically excluding matches without a unique
-#' 3-, 2-, and 1-vote winner, such as vote-less matches), plus a ridge penalty.
+#' Minimises the exact (optionally match-weighted) sequential 3-2-1
+#' Plackett-Luce negative log-likelihood across all valid matches (automatically
+#' excluding matches without a unique 3-, 2-, and 1-vote winner, such as
+#' vote-less matches), plus a ridge penalty. Uses a vectorised C-level
+#' `rowsum()` gradient for fast exact BFGS convergence.
 #'
 #' @param X Standardised numeric design matrix (`n x p`).
 #' @param votes Integer/numeric vector of actual Brownlow votes (`0..3`).
 #' @param match_ids Match identifier per row.
 #' @param lam Non-negative L2 ridge penalty (default `10.0`).
-#' @param maxit Maximum BFGS iterations (default `80L`).
+#' @param maxit Maximum BFGS iterations (default `120L`).
+#' @param match_weights Optional positive numeric vector of length `nrow(X)`
+#'   giving per-row match weights (e.g. exponential season time-decay). When
+#'   `NULL` (default), all valid matches receive unit weight.
 #'
 #' @return Numeric weight vector of length `ncol(X)`.
 #' @export
-fit_pl_ridge <- function(X, votes, match_ids, lam = 10.0, maxit = 80L) {
-  m_idx <- split(seq_len(nrow(X)), match_ids)
-  m_info <- lapply(m_idx, function(idx) {
-    v <- votes[idx]
-    i3 <- which(v == 3L)
-    i2 <- which(v == 2L)
-    i1 <- which(v == 1L)
-    if (length(i3) != 1L || length(i2) != 1L || length(i1) != 1L) return(NULL)
-    list(idx = idx, i3 = i3, i2 = i2, i1 = i1)
-  })
-  m_info <- Filter(Negate(is.null), m_info)
-  n_m <- length(m_info)
-  if (n_m == 0L) {
+fit_pl_ridge <- function(X, votes, match_ids, lam = 10.0, maxit = 120L,
+                         match_weights = NULL) {
+  n <- nrow(X)
+  p <- ncol(X)
+  mids_chr <- as.character(match_ids)
+  v_int <- as.integer(votes)
+
+  m_split <- split(seq_len(n), mids_chr)
+  valid_flags <- vapply(m_split, function(idx) {
+    v <- v_int[idx]
+    sum(v == 3L, na.rm = TRUE) == 1L &&
+      sum(v == 2L, na.rm = TRUE) == 1L &&
+      sum(v == 1L, na.rm = TRUE) == 1L
+  }, logical(1))
+  valid_mids <- names(m_split)[valid_flags]
+  nm <- length(valid_mids)
+  if (nm == 0L) {
     stop("fit_pl_ridge: no valid matches with unique 3-2-1 vote winners found.")
   }
-  p <- ncol(X)
+
+  keep <- mids_chr %in% valid_mids
+  Xv <- X[keep, , drop = FALSE]
+  v_v <- v_int[keep]
+  m_int <- match(mids_chr[keep], valid_mids)
+  nv <- nrow(Xv)
+
+  idx3 <- integer(nm)
+  idx2 <- integer(nm)
+  idx1 <- integer(nm)
+  w3 <- which(v_v == 3L); idx3[m_int[w3]] <- w3
+  w2 <- which(v_v == 2L); idx2[m_int[w2]] <- w2
+  w1 <- which(v_v == 1L); idx1[m_int[w1]] <- w1
+
+  if (is.null(match_weights)) {
+    w_m <- rep(1.0, nm)
+  } else {
+    if (length(match_weights) != n) {
+      stop("fit_pl_ridge: match_weights must have length nrow(X).")
+    }
+    w_m <- as.numeric(match_weights[keep][idx3])
+    if (any(!is.finite(w_m) | w_m <= 0)) {
+      stop("fit_pl_ridge: match_weights must be finite and strictly positive.")
+    }
+  }
+  w_row <- w_m[m_int]
+  W_sum <- sum(w_m)
+  grp_split <- split(seq_len(nv), m_int)
 
   obj_grad <- function(w) {
-    sc <- as.numeric(X %*% w)
-    loss <- 0.0
-    grad <- numeric(p)
-    for (mi in m_info) {
-      idx <- mi$idx
-      s <- sc[idx]
-      s <- s - max(s)
-      ex <- exp(pmin(25, pmax(-25, s)))
+    sc <- as.numeric(Xv %*% w)
+    sc_max <- vapply(grp_split, function(ii) max(sc[ii]), numeric(1))
+    s <- pmin(25, pmax(-25, sc - sc_max[m_int]))
+    ex <- exp(s)
 
-      S1 <- sum(ex)
-      p1 <- ex / S1
-      loss <- loss - log(pmax(1e-12, p1[mi$i3]))
-      g1 <- p1
-      g1[mi$i3] <- g1[mi$i3] - 1.0
+    S1 <- as.numeric(rowsum(ex, m_int, reorder = TRUE))
+    p1 <- ex / S1[m_int]
 
-      ex2 <- ex
-      ex2[mi$i3] <- 0.0
-      S2 <- sum(ex2)
-      p2 <- ex2 / S2
-      loss <- loss - log(pmax(1e-12, p2[mi$i2]))
-      g2 <- p2
-      g2[mi$i2] <- g2[mi$i2] - 1.0
+    S2 <- pmax(1e-12, S1 - ex[idx3])
+    p2 <- ex / S2[m_int]
+    p2[idx3] <- 0.0
 
-      ex3 <- ex2
-      ex3[mi$i2] <- 0.0
-      S3 <- sum(ex3)
-      p3 <- ex3 / S3
-      loss <- loss - log(pmax(1e-12, p3[mi$i1]))
-      g3 <- p3
-      g3[mi$i1] <- g3[mi$i1] - 1.0
+    S3 <- pmax(1e-12, S2 - ex[idx2])
+    p3 <- ex / S3[m_int]
+    p3[idx3] <- 0.0
+    p3[idx2] <- 0.0
 
-      grad <- grad + as.numeric(crossprod(X[idx, , drop = FALSE], g1 + g2 + g3))
-    }
+    loss <- -sum(w_m * (
+      log(pmax(1e-12, p1[idx3])) +
+      log(pmax(1e-12, p2[idx2])) +
+      log(pmax(1e-12, p3[idx1]))
+    ))
+
+    g <- p1 + p2 + p3
+    g[idx3] <- g[idx3] - 1.0
+    g[idx2] <- g[idx2] - 1.0
+    g[idx1] <- g[idx1] - 1.0
+
+    grad <- as.numeric(crossprod(Xv, w_row * g))
     list(
-      val = loss / n_m + 0.5 * (lam / n_m) * sum(w^2),
-      gr  = grad / n_m + (lam / n_m) * w
+      val = loss / W_sum + 0.5 * (lam / W_sum) * sum(w^2),
+      gr  = grad / W_sum + (lam / W_sum) * w
     )
   }
 
@@ -337,7 +582,7 @@ fit_pl_ridge <- function(X, votes, match_ids, lam = 10.0, maxit = 80L) {
     fn = function(w) obj_grad(w)$val,
     gr = function(w) obj_grad(w)$gr,
     method = "BFGS",
-    control = list(maxit = as.integer(maxit), reltol = 1e-6)
+    control = list(maxit = as.integer(maxit), reltol = 1e-7)
   )
   stats::setNames(opt$par, colnames(X))
 }
@@ -346,42 +591,59 @@ fit_pl_ridge <- function(X, votes, match_ids, lam = 10.0, maxit = 80L) {
 #'
 #' Builds the match-relative design matrix, standardises features on the
 #' training set, and fits the sequential 3-2-1 Plackett-Luce conditional logit
-#' ridge model.
+#' ridge model with optional exponential season time-decay (`half_life`) and
+#' causal star-prominence features (`include_star_prominence`).
 #'
 #' @param train_data Training data frame with `match_id` and `target_col`.
 #' @param target_col Target column name (default `"brownlow_votes"`).
 #' @param lam Ridge penalty (default `10.0`).
 #' @param beta Plackett-Luce temperature applied at prediction time (default `1.0`).
 #' @param top_k Players ranked in exact placing probability sum (default `12L`).
+#' @param half_life Exponential time-decay half-life in seasons (`Inf` = equal
+#'   weight across all training seasons, default `Inf`).
+#' @param include_star_prominence Logical; if `TRUE`, includes causal
+#'   season-to-date star prominence and prior-halo features (`PL-v2`).
 #'
 #' @return A `plackett_luce_model` list storing weights, feature scaling, and
 #'   hyperparameters.
 #' @export
 fit_pl_model <- function(train_data, target_col = "brownlow_votes",
-                         lam = 10.0, beta = 1.0, top_k = 12L) {
+                         lam = 10.0, beta = 1.0, top_k = 12L,
+                         half_life = Inf, include_star_prominence = FALSE) {
   if (!target_col %in% names(train_data)) {
     stop(sprintf("fit_pl_model: target column '%s' not found.", target_col))
   }
   keep <- !is.na(train_data[[target_col]]) & !is.na(train_data$match_id)
   tr <- train_data[keep, , drop = FALSE]
-  X <- build_pl_feature_matrix(tr)
+  X <- build_pl_feature_matrix(tr, include_star_prominence = include_star_prominence)
   mu <- colMeans(X)
   sdv <- pmax(apply(X, 2, stats::sd), 1e-6)
   X_s <- scale(X, center = mu, scale = sdv)
-  w <- fit_pl_ridge(X_s, as.integer(tr[[target_col]]), tr$match_id, lam = lam)
+
+  mw <- NULL
+  if (is.finite(half_life) && "season" %in% names(tr)) {
+    if (half_life <= 0) stop("fit_pl_model: half_life must be positive.")
+    max_s <- max(as.numeric(tr$season), na.rm = TRUE)
+    mw <- 0.5^((max_s - as.numeric(tr$season)) / half_life)
+  }
+
+  w <- fit_pl_ridge(X_s, as.integer(tr[[target_col]]), tr$match_id,
+                    lam = lam, match_weights = mw)
 
   structure(
     list(
-      weights       = w,
-      feature_names = colnames(X),
-      mu            = mu,
-      sd            = sdv,
-      lam           = lam,
-      beta          = beta,
-      top_k         = top_k,
-      n_train_rows  = nrow(tr),
-      train_seasons = if ("season" %in% names(tr)) sort(unique(tr$season)) else NULL,
-      fitted_at     = format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+      weights                 = w,
+      feature_names           = colnames(X),
+      mu                      = mu,
+      sd                      = sdv,
+      lam                     = lam,
+      beta                    = beta,
+      top_k                   = top_k,
+      half_life               = half_life,
+      include_star_prominence = isTRUE(include_star_prominence),
+      n_train_rows            = nrow(tr),
+      train_seasons           = if ("season" %in% names(tr)) sort(unique(tr$season)) else NULL,
+      fitted_at               = format(Sys.time(), "%Y-%m-%d %H:%M:%S")
     ),
     class = "plackett_luce_model"
   )
@@ -395,11 +657,18 @@ fit_pl_model <- function(train_data, target_col = "brownlow_votes",
 #'
 #' @param pl_model Fitted object from [fit_pl_model()].
 #' @param newdata Data frame containing `match_id` and model features.
+#' @param return_scores Logical; if `TRUE`, returns `list(probs = P, scores = scores)`.
 #'
-#' @return Numeric `n x 4` matrix with columns `pl_prob_0..pl_prob_3`.
+#' @return Numeric `n x 4` matrix with columns `pl_prob_0..pl_prob_3` (or list
+#'   when `return_scores = TRUE`).
 #' @export
-predict_pl_probabilities <- function(pl_model, newdata) {
-  X <- build_pl_feature_matrix(newdata, feature_names = pl_model$feature_names)
+predict_pl_probabilities <- function(pl_model, newdata, return_scores = FALSE) {
+  inc_sp <- isTRUE(pl_model$include_star_prominence)
+  X <- build_pl_feature_matrix(
+    newdata,
+    feature_names = pl_model$feature_names,
+    include_star_prominence = inc_sp
+  )
   X_s <- scale(X, center = pl_model$mu, scale = pl_model$sd)
   scores <- as.numeric(X_s %*% pl_model$weights)
   P <- pl_prob_matrix(scores, newdata$match_id, beta = pl_model$beta, top_k = pl_model$top_k)
@@ -409,5 +678,286 @@ predict_pl_probabilities <- function(pl_model, newdata) {
                                       verbose = FALSE)$normalized_probabilities
   }
   colnames(P) <- paste0("pl_prob_", 0:3)
+  if (isTRUE(return_scores)) {
+    return(list(probs = P, scores = scores))
+  }
+  P
+}
+
+#' Build Feature Matrix for Stage-2 Stacked Within-Match Meta-PL Model
+#'
+#' Combines out-of-sample base probabilities from XGBoost, GAM, and Within-Match
+#' Plackett-Luce (`PL-v2`) with strictly target-free season star-prominence
+#' summaries (`std_ev_eb`, `std_ev_sum_log`, and optionally pre-count
+#' leave-one-match-out `lomo_ev_pg` / `lomo_ev_sum_log`) plus `team_won`
+#' star-prominence interactions.
+#'
+#' Zero target leakage: this function NEVER reads `brownlow_votes` or `actual`
+#' from `data` — only base model probabilities, `prior_dec_bv_pg` (from seasons
+#' strictly `< S`), and `team_won`.
+#'
+#' @param data Data frame containing `match_id`, `season`, `player_name`,
+#'   `x0..x3` (or `xgboost_prob_0..3`), `g0..g3` (or `gam_prob_0..3`),
+#'   `pl2_0..pl2_3` (or `pl_prob_0..3`), `pl2_sc` (or `pl_score`), `team_won`
+#'   (or `team_out_scored_opposition`), and optionally `date` / `prior_dec_bv_pg`.
+#' @param prominence_mode One of `"both"` (pre-count STD + LOMO, default),
+#'   `"std"` (strictly prior rounds `< r` only), or `"lomo"` (leave-one-match-out).
+#' @param feature_names Optional expected column names (for prediction-time alignment).
+#'
+#' @return Numeric design matrix guaranteed free of `NA`/`NaN`/`Inf`.
+#' @export
+build_meta_pl_feature_matrix <- function(data,
+                                         prominence_mode = c("both", "std", "lomo"),
+                                         feature_names = NULL) {
+  prominence_mode <- match.arg(prominence_mode)
+  df <- as.data.frame(data)
+  if (!"match_id" %in% names(df)) {
+    stop("build_meta_pl_feature_matrix: data must contain a match_id column.")
+  }
+  n <- nrow(df)
+  if (n == 0L) {
+    cols <- if (!is.null(feature_names)) feature_names else character(0)
+    return(matrix(numeric(0), nrow = 0L, ncol = length(cols),
+                  dimnames = list(NULL, cols)))
+  }
+
+  pick_col <- function(cands, default_val = 0) {
+    for (cc in cands) {
+      if (cc %in% names(df)) {
+        v <- suppressWarnings(as.numeric(df[[cc]]))
+        v[!is.finite(v)] <- default_val
+        return(v)
+      }
+    }
+    rep(default_val, n)
+  }
+
+  x0 <- pick_col(c("x0", "xgboost_prob_0"))
+  x1 <- pick_col(c("x1", "xgboost_prob_1"))
+  x2 <- pick_col(c("x2", "xgboost_prob_2"))
+  x3 <- pick_col(c("x3", "xgboost_prob_3"))
+
+  g0 <- pick_col(c("g0", "gam_prob_0"))
+  g1 <- pick_col(c("g1", "gam_prob_1"))
+  g2 <- pick_col(c("g2", "gam_prob_2"))
+  g3 <- pick_col(c("g3", "gam_prob_3"))
+
+  pl0 <- pick_col(c("pl2_0", "pl_prob_0"))
+  pl1 <- pick_col(c("pl2_1", "pl_prob_1"))
+  pl2 <- pick_col(c("pl2_2", "pl_prob_2"))
+  pl3 <- pick_col(c("pl2_3", "pl_prob_3"))
+  pl_sc <- if ("pl2_sc" %in% names(df)) {
+    pick_col("pl2_sc")
+  } else if ("pl_score" %in% names(df)) {
+    pick_col("pl_score")
+  } else {
+    log(pmax(pl3, 1e-6))
+  }
+
+  team_won <- if ("team_won" %in% names(df)) {
+    pick_col("team_won")
+  } else if ("team_out_scored_opposition" %in% names(df)) {
+    tw <- df$team_out_scored_opposition
+    v <- as.numeric(tw == 1 | tw == TRUE)
+    v[!is.finite(v)] <- 0
+    v
+  } else {
+    numeric(n)
+  }
+
+  prior_bv <- pick_col(c("prior_dec_bv_pg", "career_avg_brownlow_votes_prior_seasons"))
+
+  ev_x   <- x1 + 2 * x2 + 3 * x3
+  ev_g   <- g1 + 2 * g2 + 3 * g3
+  ev_pl  <- pl1 + 2 * pl2 + 3 * pl3
+  ev_3h  <- 0.45 * ev_x + 0.40 * ev_g + 0.15 * ev_pl
+
+  # Compute strictly target-free STD & LOMO base expected votes per (season, player_name)
+  szn_games_prior <- numeric(n)
+  szn_ev_prior    <- numeric(n)
+  lomo_ev_sum     <- numeric(n)
+  lomo_ev_pg      <- numeric(n)
+
+  if (all(c("season", "player_name") %in% names(df))) {
+    ord_key <- if ("date" %in% names(df)) {
+      as.numeric(as.Date(df$date))
+    } else if ("match_round" %in% names(df)) {
+      suppressWarnings(as.numeric(df$match_round))
+    } else {
+      seq_len(n)
+    }
+    ord_key[!is.finite(ord_key)] <- seq_len(n)[!is.finite(ord_key)]
+
+    ps_key <- paste(as.character(df$player_name), as.integer(df$season), sep = "\r")
+    for (ii in split(seq_len(n), ps_key)) {
+      m <- length(ii)
+      tot_ev <- sum(ev_3h[ii])
+      lomo_ev_sum[ii] <- pmax(0, tot_ev - ev_3h[ii])
+      lomo_ev_pg[ii]  <- lomo_ev_sum[ii] / max(1, m - 1)
+      if (m > 1L) {
+        ii_ord <- ii[order(ord_key[ii])]
+        szn_games_prior[ii_ord] <- seq_len(m) - 1L
+        szn_ev_prior[ii_ord]    <- c(0, cumsum(ev_3h[ii_ord[-m]]))
+      }
+    }
+  }
+
+  std_ev_eb       <- (szn_ev_prior + 5 * prior_bv) / (szn_games_prior + 5)
+  std_ev_sum_log  <- log1p(pmax(0, szn_ev_prior))
+  lomo_ev_sum_log <- log1p(pmax(0, lomo_ev_sum))
+
+  m_idx <- split(seq_len(n), df$match_id)
+  mz_vec <- function(v) {
+    out <- numeric(n)
+    for (idx in m_idx) {
+      x <- v[idx]
+      s <- stats::sd(x)
+      if (is.finite(s) && s > 1e-6) out[idx] <- (x - mean(x)) / s
+    }
+    out
+  }
+
+  eps <- 1e-6
+  cols <- list(
+    l_x3     = log(pmax(x3, eps)),
+    l_g3     = log(pmax(g3, eps)),
+    l_xp     = log(pmax(1 - x0, eps)),
+    l_gp     = log(pmax(1 - g0, eps)),
+    l_xev    = log(pmax(ev_x, eps)),
+    l_gev    = log(pmax(ev_g, eps)),
+    l_pl2    = pl_sc,
+    ev_x     = ev_x,
+    ev_g     = ev_g
+  )
+
+  if (prominence_mode %in% c("std", "both")) {
+    cols[["std_ev_eb"]]      <- std_ev_eb
+    cols[["std_ev_eb_mz"]]   <- mz_vec(std_ev_eb)
+    cols[["std_ev_sum_log"]] <- std_ev_sum_log
+    cols[["won_x_std_ev"]]   <- team_won * std_ev_eb
+  }
+  if (prominence_mode %in% c("lomo", "both")) {
+    cols[["lomo_ev_pg"]]      <- lomo_ev_pg
+    cols[["lomo_ev_pg_mz"]]   <- mz_vec(lomo_ev_pg)
+    cols[["lomo_ev_sum_log"]] <- lomo_ev_sum_log
+    cols[["won_x_lomo_ev"]]   <- team_won * lomo_ev_pg
+  }
+  cols[["team_won"]] <- team_won
+
+  if (!is.null(feature_names)) {
+    for (fn in feature_names) {
+      if (is.null(cols[[fn]])) cols[[fn]] <- numeric(n)
+    }
+    cols <- cols[feature_names]
+  }
+
+  X <- do.call(cbind, cols)
+  X[!is.finite(X)] <- 0
+  X
+}
+
+#' Fit Stage-2 Stacked Within-Match Plackett-Luce Meta-Model
+#'
+#' Fits an exact sequential 3-2-1 Plackett-Luce conditional logit meta-model on
+#' strictly out-of-sample base predictions from XGBoost, GAM, and `PL-v2`
+#' augmented with season star-prominence and winning-team interactions.
+#' Directly corrects the systematic Top-20 star under-prediction and long-tail
+#' probability bleed caused by row-wise independent models + linear averaging.
+#'
+#' @param oos_train_data Data frame of strictly out-of-sample base predictions
+#'   (e.g. walk-forward 2019-2025 folds) containing `match_id`, `target_col`,
+#'   and base model probability columns.
+#' @param target_col Target column name (default `"actual"`).
+#' @param prominence_mode One of `"both"` (pre-count, default), `"std"`
+#'   (strictly round-by-round causal), or `"lomo"`.
+#' @param lam Ridge regularisation penalty (default `50.0` for `"both"`, `25.0`
+#'   recommended for `"std"`).
+#' @param beta Plackett-Luce temperature (default `1.0`).
+#' @param top_k Players ranked in exact placing probability sum (default `12L`).
+#' @param half_life Exponential season time-decay half-life (`Inf` = equal weight).
+#'
+#' @return A `meta_pl_model` object storing fitted weights, scaling, and metadata.
+#' @export
+fit_meta_pl_model <- function(oos_train_data,
+                              target_col = "actual",
+                              prominence_mode = c("both", "std", "lomo"),
+                              lam = 50.0,
+                              beta = 1.0,
+                              top_k = 12L,
+                              half_life = Inf) {
+  prominence_mode <- match.arg(prominence_mode)
+  if (!target_col %in% names(oos_train_data)) {
+    stop(sprintf("fit_meta_pl_model: target column '%s' not found.", target_col))
+  }
+  keep <- !is.na(oos_train_data[[target_col]]) & !is.na(oos_train_data$match_id)
+  tr <- oos_train_data[keep, , drop = FALSE]
+
+  X <- build_meta_pl_feature_matrix(tr, prominence_mode = prominence_mode)
+  mu <- colMeans(X)
+  sdv <- pmax(apply(X, 2, stats::sd), 1e-6)
+  X_s <- scale(X, center = mu, scale = sdv)
+
+  mw <- NULL
+  if (is.finite(half_life) && "season" %in% names(tr)) {
+    if (half_life <= 0) stop("fit_meta_pl_model: half_life must be positive.")
+    max_s <- max(as.numeric(tr$season), na.rm = TRUE)
+    mw <- 0.5^((max_s - as.numeric(tr$season)) / half_life)
+  }
+
+  w <- fit_pl_ridge(X_s, as.integer(tr[[target_col]]), tr$match_id,
+                    lam = lam, match_weights = mw)
+
+  structure(
+    list(
+      weights         = w,
+      feature_names   = colnames(X),
+      mu              = mu,
+      sd              = sdv,
+      prominence_mode = prominence_mode,
+      lam             = lam,
+      beta            = beta,
+      top_k           = top_k,
+      half_life       = half_life,
+      n_train_rows    = nrow(tr),
+      train_seasons   = if ("season" %in% names(tr)) sort(unique(tr$season)) else NULL,
+      fitted_at       = format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+    ),
+    class = "meta_pl_model"
+  )
+}
+
+#' Predict Probabilities with a Fitted Stage-2 Meta-PL Model
+#'
+#' Scores new player-match rows with a fitted [fit_meta_pl_model()] object and
+#' returns a doubly-stochastic `n x 4` probability matrix `[meta_prob_0..meta_prob_3]`
+#' conserving exactly 6 expected votes per match, whose `meta_prob_3` column is
+#' the exact Plackett-Luce worth (zero marginal distortion in
+#' [simulate_counts_vectorised()]).
+#'
+#' @param meta_model Fitted object from [fit_meta_pl_model()].
+#' @param newdata Data frame containing `match_id` and base model probability columns.
+#' @param return_scores Logical; if `TRUE`, returns `list(probs = P, scores = scores)`.
+#'
+#' @return Numeric `n x 4` matrix with columns `meta_prob_0..meta_prob_3` (or
+#'   list when `return_scores = TRUE`).
+#' @export
+predict_meta_pl_probabilities <- function(meta_model, newdata, return_scores = FALSE) {
+  X <- build_meta_pl_feature_matrix(
+    newdata,
+    prominence_mode = meta_model$prominence_mode,
+    feature_names = meta_model$feature_names
+  )
+  X_s <- scale(X, center = meta_model$mu, scale = meta_model$sd)
+  scores <- as.numeric(X_s %*% meta_model$weights)
+  P <- pl_prob_matrix(scores, newdata$match_id, beta = meta_model$beta, top_k = meta_model$top_k)
+  rs <- rowSums(P)
+  if (any(abs(rs - 1) > 1e-6)) {
+    P <- normalize_probability_matrix(P, newdata$match_id, max_votes_per_match = 6,
+                                      verbose = FALSE)$normalized_probabilities
+  }
+  colnames(P) <- paste0("meta_prob_", 0:3)
+  if (isTRUE(return_scores)) {
+    return(list(probs = P, scores = scores))
+  }
   P
 }

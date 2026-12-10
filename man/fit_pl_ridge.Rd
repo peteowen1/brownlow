@@ -4,7 +4,7 @@
 \alias{fit_pl_ridge}
 \title{Fit Within-Match Plackett-Luce Conditional Logit with L2 Regularisation}
 \usage{
-fit_pl_ridge(X, votes, match_ids, lam = 10, maxit = 80L)
+fit_pl_ridge(X, votes, match_ids, lam = 10, maxit = 120L, match_weights = NULL)
 }
 \arguments{
 \item{X}{Standardised numeric design matrix (`n x p`).}
@@ -15,13 +15,19 @@ fit_pl_ridge(X, votes, match_ids, lam = 10, maxit = 80L)
 
 \item{lam}{Non-negative L2 ridge penalty (default `10.0`).}
 
-\item{maxit}{Maximum BFGS iterations (default `80L`).}
+\item{maxit}{Maximum BFGS iterations (default `120L`).}
+
+\item{match_weights}{Optional positive numeric vector of length `nrow(X)`
+giving per-row match weights (e.g. exponential season time-decay). When
+`NULL` (default), all valid matches receive unit weight.}
 }
 \value{
 Numeric weight vector of length `ncol(X)`.
 }
 \description{
-Minimises the exact sequential 3-2-1 Plackett-Luce negative log-likelihood
-across all valid matches (automatically excluding matches without a unique
-3-, 2-, and 1-vote winner, such as vote-less matches), plus a ridge penalty.
+Minimises the exact (optionally match-weighted) sequential 3-2-1
+Plackett-Luce negative log-likelihood across all valid matches (automatically
+excluding matches without a unique 3-, 2-, and 1-vote winner, such as
+vote-less matches), plus a ridge penalty. Uses a vectorised C-level
+`rowsum()` gradient for fast exact BFGS convergence.
 }

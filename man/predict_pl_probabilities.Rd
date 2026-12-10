@@ -4,15 +4,18 @@
 \alias{predict_pl_probabilities}
 \title{Predict Within-Match Plackett-Luce Vote Probabilities}
 \usage{
-predict_pl_probabilities(pl_model, newdata)
+predict_pl_probabilities(pl_model, newdata, return_scores = FALSE)
 }
 \arguments{
 \item{pl_model}{Fitted object from [fit_pl_model()].}
 
 \item{newdata}{Data frame containing `match_id` and model features.}
+
+\item{return_scores}{Logical; if `TRUE`, returns `list(probs = P, scores = scores)`.}
 }
 \value{
-Numeric `n x 4` matrix with columns `pl_prob_0..pl_prob_3`.
+Numeric `n x 4` matrix with columns `pl_prob_0..pl_prob_3` (or list
+  when `return_scores = TRUE`).
 }
 \description{
 Scores new player-match rows with a fitted [fit_pl_model()] object and

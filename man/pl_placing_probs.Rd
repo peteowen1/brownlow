@@ -19,5 +19,5 @@ Exact by default (`top_k = Inf`, all players ranked). Setting `top_k` to a
 finite value truncates the field to the k highest-worth players, which is
 faster but loses tail mass that must then be renormalised away. Cost is
 O(k^2 * n) with k = min(top_k, n); a full 2,154-match season takes a few
-seconds exactly, so truncation is rarely worth the approximation.
+seconds with `top_k = 12L`.
 }
