@@ -9,7 +9,9 @@ fit_pl_model(
   target_col = "brownlow_votes",
   lam = 10,
   beta = 1,
-  top_k = 12L
+  top_k = 12L,
+  half_life = Inf,
+  include_star_prominence = FALSE
 )
 }
 \arguments{
@@ -22,6 +24,12 @@ fit_pl_model(
 \item{beta}{Plackett-Luce temperature applied at prediction time (default `1.0`).}
 
 \item{top_k}{Players ranked in exact placing probability sum (default `12L`).}
+
+\item{half_life}{Exponential time-decay half-life in seasons (`Inf` = equal
+weight across all training seasons, default `Inf`).}
+
+\item{include_star_prominence}{Logical; if `TRUE`, includes causal
+season-to-date star prominence and prior-halo features (`PL-v2`).}
 }
 \value{
 A `plackett_luce_model` list storing weights, feature scaling, and
@@ -30,5 +38,6 @@ A `plackett_luce_model` list storing weights, feature scaling, and
 \description{
 Builds the match-relative design matrix, standardises features on the
 training set, and fits the sequential 3-2-1 Plackett-Luce conditional logit
-ridge model.
+ridge model with optional exponential season time-decay (`half_life`) and
+causal star-prominence features (`include_star_prominence`).
 }
