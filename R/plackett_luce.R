@@ -689,26 +689,33 @@ predict_pl_probabilities <- function(pl_model, newdata, return_scores = FALSE) {
 #' Combines out-of-sample base probabilities from XGBoost, GAM, and Within-Match
 #' Plackett-Luce (`PL-v2`) with strictly target-free season star-prominence
 #' summaries (`std_ev_eb`, `std_ev_sum_log`, and optionally pre-count
-#' leave-one-match-out `lomo_ev_pg` / `lomo_ev_sum_log`) plus `team_won`
-#' star-prominence interactions.
+#' leave-one-match-out `lomo_ev_pg` / `lomo_ev_sum_log`), `team_won`
+#' star-prominence interactions, and (by default) direct strictly causal AFLCA
+#' Coaches' Votes features (`coaches_votes`, match share/rank/gap, prior-season
+#' umpire-vs-coach halo, STD and pre-count LOMO AFLCA prominence).
 #'
 #' Zero target leakage: this function NEVER reads `brownlow_votes` or `actual`
-#' from `data` — only base model probabilities, `prior_dec_bv_pg` (from seasons
-#' strictly `< S`), and `team_won`.
+#' from `data` - only base model probabilities, `prior_dec_bv_pg` (from seasons
+#' strictly `< S`), public AFLCA `coaches_votes` (published Tuesday after each
+#' round, 100% public before Brownlow night), and `team_won`.
 #'
 #' @param data Data frame containing `match_id`, `season`, `player_name`,
 #'   `x0..x3` (or `xgboost_prob_0..3`), `g0..g3` (or `gam_prob_0..3`),
 #'   `pl2_0..pl2_3` (or `pl_prob_0..3`), `pl2_sc` (or `pl_score`), `team_won`
-#'   (or `team_out_scored_opposition`), and optionally `date` / `prior_dec_bv_pg`.
+#'   (or `team_out_scored_opposition`), and optionally `date`, `prior_dec_bv_pg`,
+#'   `coaches_votes`, `prior_dec_cv_pg`, `prior_halo_bv_vs_cv`.
 #' @param prominence_mode One of `"both"` (pre-count STD + LOMO, default),
 #'   `"std"` (strictly prior rounds `< r` only), or `"lomo"` (leave-one-match-out).
 #' @param feature_names Optional expected column names (for prediction-time alignment).
+#' @param include_aflca Logical; if `TRUE` (default), append strictly causal
+#'   direct AFLCA Coaches' Votes match, halo, STD, and pre-count LOMO features.
 #'
 #' @return Numeric design matrix guaranteed free of `NA`/`NaN`/`Inf`.
 #' @export
 build_meta_pl_feature_matrix <- function(data,
                                          prominence_mode = c("both", "std", "lomo"),
-                                         feature_names = NULL) {
+                                         feature_names = NULL,
+                                         include_aflca = TRUE) {
   prominence_mode <- match.arg(prominence_mode)
   df <- as.data.frame(data)
   if (!"match_id" %in% names(df)) {
@@ -772,11 +779,18 @@ build_meta_pl_feature_matrix <- function(data,
   ev_pl  <- pl1 + 2 * pl2 + 3 * pl3
   ev_3h  <- 0.45 * ev_x + 0.40 * ev_g + 0.15 * ev_pl
 
-  # Compute strictly target-free STD & LOMO base expected votes per (season, player_name)
+  # Compute strictly target-free STD & LOMO base expected votes (and AFLCA votes)
+  # per (season, player_name)
   szn_games_prior <- numeric(n)
   szn_ev_prior    <- numeric(n)
   lomo_ev_sum     <- numeric(n)
   lomo_ev_pg      <- numeric(n)
+
+  use_aflca <- isTRUE(include_aflca)
+  cv_num <- if (use_aflca) pick_col("coaches_votes", 0) else numeric(n)
+  szn_cv_prior <- numeric(n)
+  lomo_cv_sum  <- numeric(n)
+  lomo_cv_pg   <- numeric(n)
 
   if (all(c("season", "player_name") %in% names(df))) {
     ord_key <- if ("date" %in% names(df)) {
@@ -794,10 +808,18 @@ build_meta_pl_feature_matrix <- function(data,
       tot_ev <- sum(ev_3h[ii])
       lomo_ev_sum[ii] <- pmax(0, tot_ev - ev_3h[ii])
       lomo_ev_pg[ii]  <- lomo_ev_sum[ii] / max(1, m - 1)
+      if (use_aflca) {
+        tot_cv <- sum(cv_num[ii])
+        lomo_cv_sum[ii] <- pmax(0, tot_cv - cv_num[ii])
+        lomo_cv_pg[ii]  <- lomo_cv_sum[ii] / max(1, m - 1)
+      }
       if (m > 1L) {
         ii_ord <- ii[order(ord_key[ii])]
         szn_games_prior[ii_ord] <- seq_len(m) - 1L
         szn_ev_prior[ii_ord]    <- c(0, cumsum(ev_3h[ii_ord[-m]]))
+        if (use_aflca) {
+          szn_cv_prior[ii_ord] <- c(0, cumsum(cv_num[ii_ord[-m]]))
+        }
       }
     }
   }
@@ -844,6 +866,46 @@ build_meta_pl_feature_matrix <- function(data,
   }
   cols[["team_won"]] <- team_won
 
+  if (use_aflca) {
+    prior_halo <- pick_col("prior_halo_bv_vs_cv", 0)
+    prior_cv   <- pick_col(c("prior_dec_cv_pg", "career_avg_coaches_votes"), 0)
+
+    cv_share    <- numeric(n)
+    cv_gap_top  <- numeric(n)
+    cv_rank_inv <- numeric(n)
+    for (idx in m_idx) {
+      v <- cv_num[idx]
+      s <- sum(v)
+      if (s > 0) cv_share[idx] <- v / s
+      cv_gap_top[idx]  <- v - max(v)
+      cv_rank_inv[idx] <- 1 / rank(-v, ties.method = "average")
+    }
+
+    cols[["cv_num"]]         <- cv_num
+    cols[["cv_share"]]       <- cv_share
+    cols[["cv_sqrt"]]        <- sqrt(pmax(0, cv_num))
+    cols[["cv_ge8"]]         <- as.numeric(cv_num >= 8)
+    cols[["cv_eq10"]]        <- as.numeric(cv_num >= 10)
+    cols[["cv_gap_top"]]     <- cv_gap_top
+    cols[["cv_rank_inv"]]    <- cv_rank_inv
+    cols[["won_x_cv_share"]] <- team_won * cv_share
+    cols[["cv_minus_ev3h"]]  <- 6.0 * cv_share - ev_3h
+    cols[["prior_halo_cv"]]  <- prior_halo
+
+    if (prominence_mode %in% c("std", "both")) {
+      std_cv_eb <- (szn_cv_prior + 5 * prior_cv) / (szn_games_prior + 5)
+      cols[["std_cv_eb"]]      <- std_cv_eb
+      cols[["std_cv_eb_mz"]]   <- mz_vec(std_cv_eb)
+      cols[["std_cv_sum_log"]] <- log1p(pmax(0, szn_cv_prior))
+    }
+    if (prominence_mode %in% c("lomo", "both")) {
+      cols[["lomo_cv_pg"]]      <- lomo_cv_pg
+      cols[["lomo_cv_pg_mz"]]   <- mz_vec(lomo_cv_pg)
+      cols[["lomo_cv_sum_log"]] <- log1p(pmax(0, lomo_cv_sum))
+      cols[["won_x_lomo_cv"]]   <- team_won * lomo_cv_pg
+    }
+  }
+
   if (!is.null(feature_names)) {
     for (fn in feature_names) {
       if (is.null(cols[[fn]])) cols[[fn]] <- numeric(n)
@@ -860,7 +922,8 @@ build_meta_pl_feature_matrix <- function(data,
 #'
 #' Fits an exact sequential 3-2-1 Plackett-Luce conditional logit meta-model on
 #' strictly out-of-sample base predictions from XGBoost, GAM, and `PL-v2`
-#' augmented with season star-prominence and winning-team interactions.
+#' augmented with season star-prominence, winning-team interactions, and
+#' (by default) direct strictly causal AFLCA Coaches' Votes features.
 #' Directly corrects the systematic Top-20 star under-prediction and long-tail
 #' probability bleed caused by row-wise independent models + linear averaging.
 #'
@@ -870,21 +933,24 @@ build_meta_pl_feature_matrix <- function(data,
 #' @param target_col Target column name (default `"actual"`).
 #' @param prominence_mode One of `"both"` (pre-count, default), `"std"`
 #'   (strictly round-by-round causal), or `"lomo"`.
-#' @param lam Ridge regularisation penalty (default `50.0` for `"both"`, `25.0`
-#'   recommended for `"std"`).
+#' @param lam Ridge regularisation penalty (default `100.0` for `"both"` with
+#'   direct AFLCA; `25.0` recommended for `"std"`).
 #' @param beta Plackett-Luce temperature (default `1.0`).
 #' @param top_k Players ranked in exact placing probability sum (default `12L`).
 #' @param half_life Exponential season time-decay half-life (`Inf` = equal weight).
+#' @param include_aflca Logical; if `TRUE` (default), include direct strictly
+#'   causal AFLCA Coaches' Votes match, halo, STD, and LOMO features.
 #'
 #' @return A `meta_pl_model` object storing fitted weights, scaling, and metadata.
 #' @export
 fit_meta_pl_model <- function(oos_train_data,
                               target_col = "actual",
                               prominence_mode = c("both", "std", "lomo"),
-                              lam = 50.0,
+                              lam = 100.0,
                               beta = 1.0,
                               top_k = 12L,
-                              half_life = Inf) {
+                              half_life = Inf,
+                              include_aflca = TRUE) {
   prominence_mode <- match.arg(prominence_mode)
   if (!target_col %in% names(oos_train_data)) {
     stop(sprintf("fit_meta_pl_model: target column '%s' not found.", target_col))
@@ -892,7 +958,11 @@ fit_meta_pl_model <- function(oos_train_data,
   keep <- !is.na(oos_train_data[[target_col]]) & !is.na(oos_train_data$match_id)
   tr <- oos_train_data[keep, , drop = FALSE]
 
-  X <- build_meta_pl_feature_matrix(tr, prominence_mode = prominence_mode)
+  X <- build_meta_pl_feature_matrix(
+    tr,
+    prominence_mode = prominence_mode,
+    include_aflca = include_aflca
+  )
   mu <- colMeans(X)
   sdv <- pmax(apply(X, 2, stats::sd), 1e-6)
   X_s <- scale(X, center = mu, scale = sdv)
@@ -914,6 +984,7 @@ fit_meta_pl_model <- function(oos_train_data,
       mu              = mu,
       sd              = sdv,
       prominence_mode = prominence_mode,
+      include_aflca   = isTRUE(include_aflca),
       lam             = lam,
       beta            = beta,
       top_k           = top_k,
@@ -945,7 +1016,8 @@ predict_meta_pl_probabilities <- function(meta_model, newdata, return_scores = F
   X <- build_meta_pl_feature_matrix(
     newdata,
     prominence_mode = meta_model$prominence_mode,
-    feature_names = meta_model$feature_names
+    feature_names = meta_model$feature_names,
+    include_aflca = isTRUE(meta_model$include_aflca)
   )
   X_s <- scale(X, center = meta_model$mu, scale = meta_model$sd)
   scores <- as.numeric(X_s %*% meta_model$weights)

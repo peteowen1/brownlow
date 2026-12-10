@@ -155,7 +155,8 @@ run_nested_meta <- function(mode, lam) {
     tr_s <- wf_tr[season < S]
     te_s <- wf_tr[season == S]
     mm <- fit_meta_pl_model(tr_s, target_col = "actual", prominence_mode = mode,
-                            lam = lam, beta = 1.0, top_k = PL_TOP_K)
+                            lam = lam, beta = 1.0, top_k = PL_TOP_K,
+                            include_aflca = FALSE)
     Pm <- predict_meta_pl_probabilities(mm, te_s)
     out[[as.character(S)]] <- data.table(
       season = S, match_id = te_s$match_id,
@@ -221,9 +222,11 @@ fwrite(cv_summary, file.path(REPO_ROOT, "analysis/harness/eval_meta_pl_cv_2021_2
 # ---- 4. Strictly OOS 2026 Evaluation (Trained <= 2025 ONLY!) -----------------
 cat("\n=== 4. Evaluating Strictly OOS on 2026 Actuals & All 6 Sportsbet Markets ===\n")
 meta_std_prod  <- fit_meta_pl_model(wf_tr, target_col = "actual", prominence_mode = "std",
-                                    lam = 25.0, beta = 1.0, top_k = PL_TOP_K)
+                                    lam = 25.0, beta = 1.0, top_k = PL_TOP_K,
+                                    include_aflca = FALSE)
 meta_both_prod <- fit_meta_pl_model(wf_tr, target_col = "actual", prominence_mode = "both",
-                                    lam = 50.0, beta = 1.0, top_k = PL_TOP_K)
+                                    lam = 50.0, beta = 1.0, top_k = PL_TOP_K,
+                                    include_aflca = FALSE)
 
 xg26 <- as.data.table(readRDS(file.path(REPO_ROOT, "results/xgboost_probabilities.rds")))[season == 2026L]
 gm26 <- as.data.table(readRDS(file.path(REPO_ROOT, "results/gam_probabilities.rds")))[season == 2026L]

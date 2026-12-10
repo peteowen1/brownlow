@@ -8,10 +8,11 @@ fit_meta_pl_model(
   oos_train_data,
   target_col = "actual",
   prominence_mode = c("both", "std", "lomo"),
-  lam = 50,
+  lam = 100,
   beta = 1,
   top_k = 12L,
-  half_life = Inf
+  half_life = Inf,
+  include_aflca = TRUE
 )
 }
 \arguments{
@@ -24,14 +25,17 @@ and base model probability columns.}
 \item{prominence_mode}{One of `"both"` (pre-count, default), `"std"`
 (strictly round-by-round causal), or `"lomo"`.}
 
-\item{lam}{Ridge regularisation penalty (default `50.0` for `"both"`, `25.0`
-recommended for `"std"`).}
+\item{lam}{Ridge regularisation penalty (default `100.0` for `"both"` with
+direct AFLCA; `25.0` recommended for `"std"`).}
 
 \item{beta}{Plackett-Luce temperature (default `1.0`).}
 
 \item{top_k}{Players ranked in exact placing probability sum (default `12L`).}
 
 \item{half_life}{Exponential season time-decay half-life (`Inf` = equal weight).}
+
+\item{include_aflca}{Logical; if `TRUE` (default), include direct strictly
+causal AFLCA Coaches' Votes match, halo, STD, and LOMO features.}
 }
 \value{
 A `meta_pl_model` object storing fitted weights, scaling, and metadata.
@@ -39,7 +43,8 @@ A `meta_pl_model` object storing fitted weights, scaling, and metadata.
 \description{
 Fits an exact sequential 3-2-1 Plackett-Luce conditional logit meta-model on
 strictly out-of-sample base predictions from XGBoost, GAM, and `PL-v2`
-augmented with season star-prominence and winning-team interactions.
+augmented with season star-prominence, winning-team interactions, and
+(by default) direct strictly causal AFLCA Coaches' Votes features.
 Directly corrects the systematic Top-20 star under-prediction and long-tail
 probability bleed caused by row-wise independent models + linear averaging.
 }

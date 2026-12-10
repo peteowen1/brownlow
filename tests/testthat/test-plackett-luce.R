@@ -155,26 +155,58 @@ test_that("fit_meta_pl_model and predict_meta_pl_probabilities are leak-free and
       pl2_sc = base_s,
       team_won = as.integer(seq_len(n_players) <= 4L),
       prior_dec_bv_pg = c(1.2, 0.7, 0.3, 0.1, 0, 0, 0, 0),
+      coaches_votes = c(10, 8, 6, 4, 2, 0, 0, 0)[rank(-true_s)],
+      prior_dec_cv_pg = c(4.5, 2.8, 1.4, 0.6, 0.2, 0, 0, 0),
+      prior_halo_bv_vs_cv = c(0.15, 0.05, 0, 0, 0, 0, 0, 0),
       actual = votes
     )
   })
   oos_df <- do.call(rbind, rows)
 
-  for (pm in c("std", "both")) {
-    meta_mod <- fit_meta_pl_model(oos_df, target_col = "actual", prominence_mode = pm, lam = 15.0, top_k = 8L)
-    expect_s3_class(meta_mod, "meta_pl_model")
-    P_m <- predict_meta_pl_probabilities(meta_mod, oos_df)
-    expect_equal(dim(P_m), c(nrow(oos_df), 4L))
-    expect_identical(colnames(P_m), paste0("meta_prob_", 0:3))
-    expect_true(all(P_m >= 0 & P_m <= 1))
-    expect_true(max(abs(rowSums(P_m) - 1)) < 1e-6)
-    ev_m <- as.numeric(P_m %*% c(0, 1, 2, 3))
-    expect_true(max(abs(tapply(ev_m, oos_df$match_id, sum) - 6)) < 1e-5)
+  for (inc_cv in c(FALSE, TRUE)) {
+    for (pm in c("std", "both")) {
+      meta_mod <- fit_meta_pl_model(
+        oos_df, target_col = "actual", prominence_mode = pm,
+        lam = 15.0, top_k = 8L, include_aflca = inc_cv
+      )
+      expect_s3_class(meta_mod, "meta_pl_model")
+      expect_identical(meta_mod$include_aflca, inc_cv)
+      if (inc_cv) {
+        expect_true(all(c("cv_num", "cv_share", "cv_eq10", "prior_halo_cv", "std_cv_eb") %in% meta_mod$feature_names))
+        if (pm == "both") {
+          expect_true(all(c("lomo_cv_pg", "lomo_cv_sum_log", "won_x_lomo_cv") %in% meta_mod$feature_names))
+        } else {
+          expect_false("lomo_cv_pg" %in% meta_mod$feature_names)
+        }
+      } else {
+        expect_false("cv_num" %in% meta_mod$feature_names)
+      }
 
-    # Zero-leakage invariance: scrambling `actual` in newdata must NOT change predictions!
-    oos_scrambled <- oos_df
-    oos_scrambled$actual <- 0L
-    P_scr <- predict_meta_pl_probabilities(meta_mod, oos_scrambled)
-    expect_identical(P_m, P_scr)
+      P_m <- predict_meta_pl_probabilities(meta_mod, oos_df)
+      expect_equal(dim(P_m), c(nrow(oos_df), 4L))
+      expect_identical(colnames(P_m), paste0("meta_prob_", 0:3))
+      expect_true(all(P_m >= 0 & P_m <= 1))
+      expect_true(max(abs(rowSums(P_m) - 1)) < 1e-6)
+      ev_m <- as.numeric(P_m %*% c(0, 1, 2, 3))
+      expect_true(max(abs(tapply(ev_m, oos_df$match_id, sum) - 6)) < 1e-5)
+
+      # Zero-leakage invariance: scrambling `actual` in newdata must NOT change predictions!
+      oos_scrambled <- oos_df
+      oos_scrambled$actual <- 0L
+      P_scr <- predict_meta_pl_probabilities(meta_mod, oos_scrambled)
+      expect_identical(P_m, P_scr)
+    }
   }
+
+  # Strict round causality of STD AFLCA features in build_meta_pl_feature_matrix
+  X_std <- build_meta_pl_feature_matrix(oos_df, prominence_mode = "std", include_aflca = TRUE)
+  p1_2024 <- which(oos_df$player_name == "P1" & oos_df$season == 2024L)
+  expect_equal(unname(X_std[p1_2024[1], "std_cv_sum_log"]), 0)
+  expect_equal(unname(X_std[p1_2024[2], "std_cv_sum_log"]), log1p(oos_df$coaches_votes[p1_2024[1]]))
+
+  # Missing coaches_votes columns are handled cleanly without NA/Inf
+  oos_nocv <- oos_df[, setdiff(names(oos_df), c("coaches_votes", "prior_dec_cv_pg", "prior_halo_bv_vs_cv"))]
+  X_nocv <- build_meta_pl_feature_matrix(oos_nocv, prominence_mode = "both", include_aflca = TRUE)
+  expect_false(any(!is.finite(X_nocv)))
+  expect_true(all(X_nocv[, "cv_num"] == 0))
 })

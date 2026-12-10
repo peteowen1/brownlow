@@ -7,19 +7,24 @@
 build_meta_pl_feature_matrix(
   data,
   prominence_mode = c("both", "std", "lomo"),
-  feature_names = NULL
+  feature_names = NULL,
+  include_aflca = TRUE
 )
 }
 \arguments{
 \item{data}{Data frame containing `match_id`, `season`, `player_name`,
 `x0..x3` (or `xgboost_prob_0..3`), `g0..g3` (or `gam_prob_0..3`),
 `pl2_0..pl2_3` (or `pl_prob_0..3`), `pl2_sc` (or `pl_score`), `team_won`
-(or `team_out_scored_opposition`), and optionally `date` / `prior_dec_bv_pg`.}
+(or `team_out_scored_opposition`), and optionally `date`, `prior_dec_bv_pg`,
+`coaches_votes`, `prior_dec_cv_pg`, `prior_halo_bv_vs_cv`.}
 
 \item{prominence_mode}{One of `"both"` (pre-count STD + LOMO, default),
 `"std"` (strictly prior rounds `< r` only), or `"lomo"` (leave-one-match-out).}
 
 \item{feature_names}{Optional expected column names (for prediction-time alignment).}
+
+\item{include_aflca}{Logical; if `TRUE` (default), append strictly causal
+direct AFLCA Coaches' Votes match, halo, STD, and pre-count LOMO features.}
 }
 \value{
 Numeric design matrix guaranteed free of `NA`/`NaN`/`Inf`.
@@ -28,11 +33,14 @@ Numeric design matrix guaranteed free of `NA`/`NaN`/`Inf`.
 Combines out-of-sample base probabilities from XGBoost, GAM, and Within-Match
 Plackett-Luce (`PL-v2`) with strictly target-free season star-prominence
 summaries (`std_ev_eb`, `std_ev_sum_log`, and optionally pre-count
-leave-one-match-out `lomo_ev_pg` / `lomo_ev_sum_log`) plus `team_won`
-star-prominence interactions.
+leave-one-match-out `lomo_ev_pg` / `lomo_ev_sum_log`), `team_won`
+star-prominence interactions, and (by default) direct strictly causal AFLCA
+Coaches' Votes features (`coaches_votes`, match share/rank/gap, prior-season
+umpire-vs-coach halo, STD and pre-count LOMO AFLCA prominence).
 }
 \details{
 Zero target leakage: this function NEVER reads `brownlow_votes` or `actual`
-from `data` — only base model probabilities, `prior_dec_bv_pg` (from seasons
-strictly `< S`), and `team_won`.
+from `data` - only base model probabilities, `prior_dec_bv_pg` (from seasons
+strictly `< S`), public AFLCA `coaches_votes` (published Tuesday after each
+round, 100% public before Brownlow night), and `team_won`.
 }
