@@ -32,7 +32,7 @@
 #' @export
 publish_predictions_history <- function(predictions,
                                         verse = "brownlow",
-                                        model_version = as.character(utils::packageVersion("brownlow")),
+                                        model_version = BROWNLOW_MODEL_VERSION,
                                         dir = "results/predictions_history",
                                         upload = TRUE,
                                         repo = "peteowen1/brownlow",
@@ -108,11 +108,23 @@ publish_predictions_history <- function(predictions,
 #'   (or `avg_win_probability` in 0-100 percent). Optional `top_5_probability`,
 #'   `top_10_probability`, `mean_votes`, and `team` columns are preserved.
 #' @param season Integer AFL season year (e.g., `2026L` or `2027L`).
+#' @param model_version Character model version stamp (default
+#'   [BROWNLOW_MODEL_VERSION], or `summary_df$model_version` if present).
 #' @return Tibble ready for [publish_predictions_history()].
 #' @export
-format_brownlow_history <- function(summary_df, season = as.integer(format(Sys.Date(), "%Y"))) {
+format_brownlow_history <- function(summary_df,
+                                    season = as.integer(format(Sys.Date(), "%Y")),
+                                    model_version = NULL) {
   stopifnot(is.data.frame(summary_df), "player_name" %in% names(summary_df))
   event_lbl <- sprintf("%d AFL Brownlow Medal", as.integer(season))
+
+  mv <- if (!is.null(model_version) && nzchar(as.character(model_version)[1L])) {
+    as.character(model_version)[1L]
+  } else if ("model_version" %in% names(summary_df) && any(nzchar(na.omit(as.character(summary_df$model_version))))) {
+    as.character(na.omit(summary_df$model_version))[1L]
+  } else {
+    BROWNLOW_MODEL_VERSION
+  }
 
   norm_prob <- function(v) {
     v <- as.numeric(v)
@@ -130,7 +142,8 @@ format_brownlow_history <- function(summary_df, season = as.integer(format(Sys.D
       selection = as.character(summary_df$player_name),
       team = if ("team" %in% names(summary_df)) as.character(summary_df$team) else NA_character_,
       probability = norm_prob(summary_df[[win_col]]),
-      expected_votes = if ("mean_votes" %in% names(summary_df)) as.numeric(summary_df$mean_votes) else NA_real_
+      expected_votes = if ("mean_votes" %in% names(summary_df)) as.numeric(summary_df$mean_votes) else NA_real_,
+      model_version = mv
     )
   )
 
@@ -142,7 +155,8 @@ format_brownlow_history <- function(summary_df, season = as.integer(format(Sys.D
         selection = as.character(summary_df$player_name),
         team = if ("team" %in% names(summary_df)) as.character(summary_df$team) else NA_character_,
         probability = norm_prob(summary_df[[pair[1L]]]),
-        expected_votes = if ("mean_votes" %in% names(summary_df)) as.numeric(summary_df$mean_votes) else NA_real_
+        expected_votes = if ("mean_votes" %in% names(summary_df)) as.numeric(summary_df$mean_votes) else NA_real_,
+        model_version = mv
       )
     }
   }

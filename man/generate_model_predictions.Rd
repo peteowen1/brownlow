@@ -8,7 +8,11 @@ generate_model_predictions(
   prediction_data,
   trained_models,
   feature_cols,
-  verbose = TRUE
+  verbose = TRUE,
+  prior_history = NULL,
+  aflca_votes = NULL,
+  use_meta_pl = TRUE,
+  model_version = BROWNLOW_MODEL_VERSION
 )
 }
 \arguments{
@@ -19,10 +23,24 @@ generate_model_predictions(
 \item{feature_cols}{Character vector of feature column names}
 
 \item{verbose}{Logical whether to show progress}
+
+\item{prior_history}{Optional prior-season data frame (`season < target`) for
+causal star-prominence & prior-halo features}
+
+\item{aflca_votes}{Optional weekly AFLCA Coaches' Votes tibble}
+
+\item{use_meta_pl}{Logical; if `TRUE` (default), use promoted
+`Meta-PL+AFLCA_BOTH` when `meta_pl` / `plackett_luce` models are provided}
+
+\item{model_version}{Character version tag (default [BROWNLOW_MODEL_VERSION])}
 }
 \value{
-List with predictions
+List with probability matrices and model lineage metadata
 }
 \description{
-Generate predictions from trained models with proper error handling
+Generate predictions from trained models with proper error handling.
+When `PL` (`plackett_luce`) and `meta_pl` (`Meta-PL+AFLCA_BOTH`) models are
+available and `use_meta_pl = TRUE`, routes ensemble predictions through
+[predict_brownlow_meta_pl_live()] with graceful fallback if AFLCA votes are
+absent for any round, and stamps `model_version`.
 }

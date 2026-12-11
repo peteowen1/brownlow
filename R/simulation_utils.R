@@ -1402,12 +1402,27 @@ load_simulation_data <- function(target_season, verbose = TRUE) {
     }
   }
 
-  # Ensemble probabilities (create from XGBoost + GAM if both available)
+  # Ensemble probabilities (preferring promoted Meta-PL+AFLCA_BOTH when available)
   if (!is.null(sim_data$xgb) && !is.null(sim_data$gam)) {
     # Get ensemble weights
     if (data_source == "predictions") {
-      # For future seasons, try to use saved ensemble or fallback to equal weights
-      if (!is.null(prob_matrices$ensemble_probs)) {
+      # For future seasons, prefer saved Meta-PL+AFLCA_BOTH / promoted ensemble
+      if (!is.null(prob_matrices$meta_pl_probs)) {
+        ensemble_probs <- prob_matrices$meta_pl_probs
+        colnames(ensemble_probs) <- paste0("ensemble_prob_", 0:3)
+
+        sim_data$ensemble <- cbind(
+          season_data %>% dplyr::select(date, season, match_round, team, player_name, brownlow_votes,
+                                       any_of(c("match_home_team", "match_away_team", "match_id"))),
+          as.data.frame(ensemble_probs)
+        ) %>%
+          dplyr::mutate(match_id = if (!"match_id" %in% names(.)) {
+            paste(date, team, sep = "_")
+          } else match_id)
+
+        attr(sim_data$ensemble, "model_version") <- prob_matrices$model_version %||% BROWNLOW_MODEL_VERSION
+        if (verbose) cat(sprintf("SUCCESS Ensemble (Meta-PL+AFLCA_BOTH): %dx%d probability matrix\n", nrow(ensemble_probs), ncol(ensemble_probs)))
+      } else if (!is.null(prob_matrices$ensemble_probs)) {
         # Use directly saved ensemble probabilities
         ensemble_probs <- prob_matrices$ensemble_probs
         colnames(ensemble_probs) <- paste0("ensemble_prob_", 0:3)
@@ -1421,6 +1436,7 @@ load_simulation_data <- function(target_season, verbose = TRUE) {
             paste(date, team, sep = "_")
           } else match_id)
 
+        attr(sim_data$ensemble, "model_version") <- prob_matrices$model_version %||% BROWNLOW_MODEL_VERSION
         if (verbose) cat(sprintf("SUCCESS Ensemble: %dx%d probability matrix (saved)\n", nrow(ensemble_probs), ncol(ensemble_probs)))
       } else {
         # Create ensemble from individual models with default weights

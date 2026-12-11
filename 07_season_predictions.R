@@ -34,10 +34,15 @@ dir.create(sprintf("plots/%d", target_season), showWarnings = FALSE, recursive =
 cat("Loading models...")
 trained_models_raw <- load_trained_models(verbose = TRUE)
 
-# Fix naming mismatch for generate_model_predictions
+# Include promoted PL-v2 and Stage-2 Meta-PL+AFLCA_BOTH heads alongside XGB + GAM
 trained_models_data <- list(
   XGBoost = trained_models_raw$xgboost,  # Uppercase for compatibility
   GAM = trained_models_raw$gam,
+  PL = trained_models_raw$plackett_luce,
+  meta_pl = trained_models_raw$meta_pl,
+  meta_pl_fallback = trained_models_raw$meta_pl_fallback,
+  weights_3head = trained_models_raw$weights_3head,
+  ensemble_weights = trained_models_raw$ensemble_weights,
   ensemble = trained_models_raw$ensemble
 )
 
@@ -56,18 +61,44 @@ if (is.null(features_data)) {
   stop(sprintf("Could not load features for %d season. Please run feature engineering first.", target_season))
 }
 
-# Prepare clean prediction dataset
+# Prepare clean prediction dataset (preserve PL-v2 / Meta-PL columns alongside base features)
+pl_extra_cols <- c(
+  "team_out_scored_opposition", "player_team", "match_winner",
+  "player_impact_share", "player_disposal_share",
+  "career_avg_brownlow_votes_prior_seasons", "career_avg_coaches_votes",
+  "career_avg_rating_points", "career_avg_supercoach_score", "recent_avg_impact",
+  "is_midfielder", "is_back"
+)
 prediction_data <- features_data$features %>%
   select(
     # Identifiers
     date, season, match_round, team, player_name,
     # Match identifier (if available)
     any_of("match_id"),
-    # Features
-    all_of(intersect(features_data$feature_cols, names(.)))
+    # Features + PL-v2 / Meta-PL context columns
+    all_of(intersect(unique(c(features_data$feature_cols, pl_extra_cols)), names(.)))
   ) %>%
   # Handle missing values
-  mutate(across(where(is.numeric), ~replace_na(.x, 0))) #%>% dplyr::filter(complete.cases(.))
+  mutate(across(where(is.numeric), ~replace_na(.x, 0)))
+
+# Load strictly prior-season history (< target_season) for causal prior-halo features
+prior_history <- tryCatch({
+  if (file.exists("data/processed/modeling_data.rds")) {
+    md_hist <- readRDS("data/processed/modeling_data.rds")
+    dplyr::bind_rows(md_hist$train, md_hist$test, md_hist$holdout) %>%
+      dplyr::filter(season < target_season)
+  } else {
+    NULL
+  }
+}, error = function(e) NULL)
+
+# Load local cached weekly AFLCA Coaches' Votes if present (graceful fallback if absent)
+aflca_cache_file <- sprintf("data/aflca/aflca_votes_%d.rds", target_season)
+aflca_votes_cached <- if (file.exists(aflca_cache_file)) {
+  tryCatch(readRDS(aflca_cache_file), error = function(e) NULL)
+} else {
+  NULL
+}
 
 cat(sprintf("✓ Prediction dataset prepared: %d observations, %d features\n",
             nrow(prediction_data), length(features_data$feature_cols)))
@@ -77,23 +108,36 @@ cat(sprintf("✓ Prediction dataset prepared: %d observations, %d features\n",
 cat("Generating predictions...")
 pred_start <- Sys.time()
 
-# Generate predictions using utility function
+# Generate predictions using promoted Meta-PL+AFLCA_BOTH hierarchical pipeline
 predictions <- generate_model_predictions(
   prediction_data = prediction_data,
   trained_models = trained_models_data,
   feature_cols = features_data$feature_cols,
+  prior_history = prior_history,
+  aflca_votes = aflca_votes_cached,
+  use_meta_pl = TRUE,
+  model_version = BROWNLOW_MODEL_VERSION,
   verbose = TRUE
 )
+
+active_model_version <- predictions$model_version %||% BROWNLOW_MODEL_VERSION
+active_head_used <- predictions$head_used %||% "meta_pl_aflca_both"
+cat(sprintf("✓ Active head: %s | model_version: %s\n", active_head_used, active_model_version))
 
 # Apply Enhanced AFL voting constraints with comprehensive validation
 cat("\n=== APPLYING ENHANCED CONSTRAINT VALIDATION ===\n")
 
+prob_list_for_constraints <- list(
+  xgboost_probs = predictions$xgboost_probs,
+  gam_probs = predictions$gam_probs,
+  ensemble_probs = predictions$ensemble_probs
+)
+if (!is.null(predictions$pl_probs)) {
+  prob_list_for_constraints$pl_probs <- predictions$pl_probs
+}
+
 constrained_results <- apply_prediction_constraints(
-  prob_matrices = list(
-    xgboost_probs = predictions$xgboost_probs,
-    gam_probs = predictions$gam_probs,
-    ensemble_probs = predictions$ensemble_probs
-  ),
+  prob_matrices = prob_list_for_constraints,
   prediction_data = prediction_data,
   verbose = TRUE,
   return_full_diagnostics = TRUE  # Get detailed validation
@@ -143,13 +187,16 @@ cat(sprintf("✓ All predictions generated in %.1f seconds\n", as.numeric(pred_t
 
 cat("Creating summary...")
 
-# Combine all predictions
+# Combine all predictions (ensemble_pred uses promoted Meta-PL+AFLCA_BOTH)
 season_predictions <- prediction_data %>%
   select(date, any_of("match_id"), season, match_round, team, player_name) %>%
   mutate(
     xgboost_pred = constrained_predictions$xgboost_probs,
     gam_pred = constrained_predictions$gam_probs,
+    pl_pred = if (!is.null(constrained_predictions$pl_probs)) constrained_predictions$pl_probs else NA_real_,
     ensemble_pred = constrained_predictions$ensemble_probs,
+    model_version = active_model_version,
+    head_used = active_head_used,
     prediction_date = Sys.Date()
   )
 
@@ -255,7 +302,8 @@ player_vote_expectations <- player_vote_expectations %>%
       rank <= 3 ~ "Medium",
       rank <= 10 ~ "Low",
       TRUE ~ "Very Low"
-    )
+    ),
+    model_version = active_model_version
   )
 
 cat(sprintf("✓ Vote expectations calculated for %d players\n", nrow(player_vote_expectations)))
@@ -264,7 +312,7 @@ cat(sprintf("✓ Vote expectations calculated for %d players\n", nrow(player_vot
 
 top_players <- head(player_vote_expectations, 50)
 
-View(player_vote_expectations)
+if (interactive()) View(player_vote_expectations)
 
 # Display top players with actual vs predicted comparison
 cat("\nTop 10 Players - Predicted vs Actual Votes:\n")
@@ -466,11 +514,17 @@ cat("Saving results...")
 saveRDS(season_predictions, sprintf("predictions/%d/detailed_predictions.rds", target_season))
 write_csv(season_predictions, sprintf("predictions/%d/detailed_predictions.csv", target_season))
 
-# Save probability matrices for simulation (script 07)
+# Save probability matrices for simulation (script 08)
 prediction_probabilities <- list(
   xgboost_probs = predictions$xgboost_probs,
   gam_probs = predictions$gam_probs,
-  ensemble_probs = predictions$ensemble_probs
+  pl_probs = predictions$pl_probs,
+  meta_pl_probs = predictions$meta_pl_probs,
+  blend_3head_probs = predictions$blend_3head_probs,
+  ensemble_probs = predictions$ensemble_probs,
+  model_version = active_model_version,
+  head_used = active_head_used,
+  aflca_coverage = predictions$aflca_coverage
 )
 saveRDS(prediction_probabilities, sprintf("predictions/%d/prediction_probabilities.rds", target_season))
 
@@ -479,14 +533,19 @@ saveRDS(player_vote_expectations, sprintf("predictions/%d/player_vote_expectatio
 write_csv(player_vote_expectations, sprintf("predictions/%d/player_vote_expectations.csv", target_season))
 
 # Save team analysis
+team_expectations$model_version <- active_model_version
 write_csv(team_expectations, sprintf("predictions/%d/team_expectations.csv", target_season))
 
 # Create summary report
 summary_report <- list(
   prediction_date = Sys.Date(),
+  model_version = active_model_version,
+  head_used = active_head_used,
+  aflca_coverage = predictions$aflca_coverage,
   total_players = nrow(player_vote_expectations),
   total_predictions = nrow(season_predictions),
   ensemble_weights = trained_models_raw$ensemble$weights,
+  weights_3head = trained_models_raw$weights_3head,
   top_10_players = head(player_vote_expectations, 10),
   medal_favorite = player_vote_expectations$player_name[1],
   predicted_winner_votes = player_vote_expectations$ensemble_total[1],
