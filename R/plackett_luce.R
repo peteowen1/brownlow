@@ -15,6 +15,22 @@
 # and the constraints hold by construction rather than by post-processing: the
 # three placings each sum to 1 across the match, so the total is always exactly 6.
 
+#' Live Promoted Brownlow Model Version Identifier
+#'
+#' Stamped on season predictions, simulation summaries, and dated prediction
+#' history exports for automated lineage verification.
+#'
+#' @export
+BROWNLOW_MODEL_VERSION <- "brownlow_meta_pl_aflca_2027"
+
+#' Default Hierarchical Season Random-Effect SD for Brownlow Simulation
+#'
+#' Calibrated strictly on 2021-2025 nested walk-forward CV season-total
+#' dispersion (`sigma_u = 0.35`, empirical/simulated SD ratio ~0.99).
+#'
+#' @export
+BROWNLOW_DEFAULT_SEASON_RE_SD <- 0.35
+
 #' Plackett-Luce Placing Probabilities Within One Match
 #'
 #' Exact by default (`top_k = Inf`, all players ranked). Setting `top_k` to a
@@ -870,13 +886,17 @@ build_meta_pl_feature_matrix <- function(data,
     prior_halo <- pick_col("prior_halo_bv_vs_cv", 0)
     prior_cv   <- pick_col(c("prior_dec_cv_pg", "career_avg_coaches_votes"), 0)
 
-    cv_share    <- numeric(n)
-    cv_gap_top  <- numeric(n)
-    cv_rank_inv <- numeric(n)
+    cv_share       <- numeric(n)
+    cv_gap_top     <- numeric(n)
+    cv_rank_inv    <- numeric(n)
+    cv_minus_ev3h  <- numeric(n)
     for (idx in m_idx) {
       v <- cv_num[idx]
       s <- sum(v)
-      if (s > 0) cv_share[idx] <- v / s
+      if (s > 0) {
+        cv_share[idx]      <- v / s
+        cv_minus_ev3h[idx] <- 6.0 * (v / s) - ev_3h[idx]
+      }
       cv_gap_top[idx]  <- v - max(v)
       cv_rank_inv[idx] <- 1 / rank(-v, ties.method = "average")
     }
@@ -889,7 +909,7 @@ build_meta_pl_feature_matrix <- function(data,
     cols[["cv_gap_top"]]     <- cv_gap_top
     cols[["cv_rank_inv"]]    <- cv_rank_inv
     cols[["won_x_cv_share"]] <- team_won * cv_share
-    cols[["cv_minus_ev3h"]]  <- 6.0 * cv_share - ev_3h
+    cols[["cv_minus_ev3h"]]  <- cv_minus_ev3h
     cols[["prior_halo_cv"]]  <- prior_halo
 
     if (prominence_mode %in% c("std", "both")) {
@@ -1032,4 +1052,294 @@ predict_meta_pl_probabilities <- function(meta_model, newdata, return_scores = F
     return(list(probs = P, scores = scores))
   }
   P
+}
+
+#' Predict Live Brownlow Probabilities via Hierarchical Meta-PL+AFLCA_BOTH
+#'
+#' Scores player-match rows through the promoted 2027 hierarchical pipeline:
+#' base XGBoost + GAM probabilities, Within-Match Plackett-Luce (`PL-v2`) with
+#' strictly causal star-prominence/prior-halo features, and Stage-2 stacked
+#' `Meta-PL+AFLCA_BOTH` (`lam = 100`, direct AFLCA Coaches' Votes).
+#'
+#' Handles incomplete or unpublished weekly AFLCA Coaches' Votes gracefully:
+#' matches whose AFLCA votes have not yet been published (all-zero or missing
+#' `coaches_votes`) are scored via `meta_pl_fallback_model` if provided, or via
+#' `meta_pl_model` with neutralised single-match AFLCA contrast features so
+#' row-sum (`= 1`) and match-total (`= 6` expected votes) constraints hold
+#' identically without distortion.
+#'
+#' @param prediction_data Data frame of player-match rows with `match_id`,
+#'   `season`, `player_name`, `team`, and match stat features.
+#' @param xgboost_probs Numeric `n x 4` matrix of XGBoost `[P(0)..P(3)]`.
+#' @param gam_probs Numeric `n x 4` matrix of GAM `[P(0)..P(3)]`.
+#' @param pl_model Optional fitted `plackett_luce_model` (`PL-v2`).
+#' @param meta_pl_model Optional fitted `meta_pl_model` (`Meta-PL+AFLCA_BOTH`).
+#' @param meta_pl_fallback_model Optional fitted no-AFLCA `meta_pl_model` used
+#'   for rounds/matches whose AFLCA votes have not yet been published.
+#' @param weights_3head Numeric length-3 weights `c(xgb, gam, pl)` for the
+#'   3-head structural blend (default `c(0.45, 0.30, 0.25)`).
+#' @param weights_2head Numeric length-2 weights `c(xgb, gam)` fallback when
+#'   neither `pl_model` nor `meta_pl_model` is provided (default `c(0.50, 0.50)`).
+#' @param aflca_votes Optional tibble of weekly AFLCA Coaches' Votes (as from
+#'   [load_aflca_votes_cache()]) to enrich missing/unpublished `coaches_votes`.
+#' @param prior_history Optional data frame of strictly prior seasons (`< S`)
+#'   used solely to compute causal prior-season Brownlow/AFLCA halo features.
+#' @param model_version Character version tag stamped on output (default
+#'   [BROWNLOW_MODEL_VERSION]).
+#' @param verbose Logical; print diagnostic summary.
+#'
+#' @return Named list containing `ensemble_probs` (primary promoted `n x 4`
+#'   matrix conserving 6 votes/match), `pl_probs`, `meta_pl_probs`,
+#'   `blend_3head_probs`, `expected_votes`, `model_version`, `head_used`,
+#'   `aflca_coverage`, `aflca_available_matches`, and `total_matches`.
+#' @export
+predict_brownlow_meta_pl_live <- function(prediction_data,
+                                          xgboost_probs,
+                                          gam_probs,
+                                          pl_model = NULL,
+                                          meta_pl_model = NULL,
+                                          meta_pl_fallback_model = NULL,
+                                          weights_3head = c(0.45, 0.30, 0.25),
+                                          weights_2head = c(0.50, 0.50),
+                                          aflca_votes = NULL,
+                                          prior_history = NULL,
+                                          model_version = BROWNLOW_MODEL_VERSION,
+                                          verbose = FALSE) {
+  df <- as.data.frame(prediction_data)
+  n <- nrow(df)
+  if (n == 0L) {
+    empty_m <- matrix(numeric(0), nrow = 0L, ncol = 4L)
+    return(list(
+      ensemble_probs = empty_m,
+      pl_probs = NULL,
+      meta_pl_probs = NULL,
+      blend_3head_probs = NULL,
+      expected_votes = numeric(0),
+      model_version = as.character(model_version),
+      head_used = "empty",
+      aflca_coverage = NA_real_,
+      aflca_available_matches = 0L,
+      total_matches = 0L
+    ))
+  }
+
+  if (!"match_id" %in% names(df)) {
+    if (all(c("date", "match_round") %in% names(df))) {
+      df$match_id <- paste(df$date, df$match_round, sep = "_")
+    } else {
+      stop("predict_brownlow_meta_pl_live: prediction_data must contain match_id.")
+    }
+  }
+
+  clean_prob_mat <- function(M) {
+    M <- as.matrix(M)
+    storage.mode(M) <- "double"
+    if (nrow(M) != n || ncol(M) != 4L) {
+      stop("predict_brownlow_meta_pl_live: base probability matrices must be nrow(prediction_data) x 4.")
+    }
+    M[!is.finite(M) | M < 0] <- 0
+    rs <- rowSums(M)
+    bad <- rs <= 0
+    if (any(bad)) {
+      M[bad, ] <- rep(c(1, 0, 0, 0), each = sum(bad))
+      rs[bad] <- 1
+    }
+    M / rs
+  }
+
+  P_xgb <- clean_prob_mat(xgboost_probs)
+  P_gam <- clean_prob_mat(gam_probs)
+
+  # Optional AFLCA enrichment without clobbering already-populated rounds
+  if (!is.null(aflca_votes) && nrow(aflca_votes) > 0L &&
+      all(c("season", "player_name") %in% names(df)) &&
+      any(c("match_round", "round") %in% names(df)) &&
+      any(c("team", "player_team") %in% names(df))) {
+    had_cv <- "coaches_votes" %in% names(df)
+    old_cv <- if (had_cv) suppressWarnings(as.numeric(df$coaches_votes)) else rep(NA_real_, n)
+    joined <- join_aflca_votes(df, aflca_votes)
+    new_cv <- suppressWarnings(as.numeric(joined$coaches_votes))
+    if (had_cv) {
+      # Keep existing positive match votes when aflca_votes only covers a subset of rounds
+      m_idx_tmp <- split(seq_len(n), df$match_id)
+      merged_cv <- ifelse(is.finite(old_cv), old_cv, 0)
+      for (ii in m_idx_tmp) {
+        if (sum(pmax(0, new_cv[ii]), na.rm = TRUE) > 0) {
+          merged_cv[ii] <- new_cv[ii]
+        }
+      }
+      df$coaches_votes <- merged_cv
+    } else {
+      df$coaches_votes <- ifelse(is.finite(new_cv), new_cv, 0)
+    }
+  } else if (!"coaches_votes" %in% names(df)) {
+    df$coaches_votes <- rep(0, n)
+  } else {
+    cv_v <- suppressWarnings(as.numeric(df$coaches_votes))
+    cv_v[!is.finite(cv_v)] <- 0
+    df$coaches_votes <- cv_v
+  }
+
+  # Measure per-match AFLCA availability
+  m_split <- split(seq_len(n), df$match_id)
+  n_matches <- length(m_split)
+  match_has_aflca <- vapply(m_split, function(ii) {
+    sum(pmax(0, df$coaches_votes[ii]), na.rm = TRUE) > 0
+  }, logical(1))
+  n_aflca_matches <- sum(match_has_aflca)
+  aflca_coverage <- if (n_matches > 0L) n_aflca_matches / n_matches else 0.0
+  row_has_aflca <- unname(match_has_aflca[as.character(df$match_id)])
+
+  # Compute strictly causal star-prominence & prior-season halo features
+  target_seasons <- if ("season" %in% names(df)) unique(as.integer(df$season)) else integer(0)
+  feat_df <- df
+  if (!is.null(prior_history) && nrow(prior_history) > 0L && length(target_seasons) > 0L) {
+    ph <- as.data.frame(prior_history)
+    if ("season" %in% names(ph)) {
+      ph <- ph[as.integer(ph$season) < min(target_seasons), , drop = FALSE]
+    }
+    if (nrow(ph) > 0L) {
+      shared_cols <- unique(c(
+        "season", "date", "match_round", "match_id", "player_name", "team",
+        "coaches_votes", "supercoach_score", "disposals", "clearances", "brownlow_votes"
+      ))
+      for (cc in setdiff(shared_cols, names(ph))) ph[[cc]] <- NA
+      for (cc in setdiff(shared_cols, names(df))) df[[cc]] <- NA
+      ph_sub <- ph[, intersect(shared_cols, names(ph)), drop = FALSE]
+      df_sub <- df[, intersect(shared_cols, names(df)), drop = FALSE]
+      ph_sub$.is_target_row <- FALSE
+      df_sub$.is_target_row <- TRUE
+      df_sub$.target_row_id <- seq_len(n)
+      ph_sub$.target_row_id <- NA_integer_
+      comb_sp <- add_pl_star_prominence_features(
+        dplyr::bind_rows(ph_sub, df_sub),
+        holdout_seasons = target_seasons
+      )
+      tgt_sp <- comb_sp[comb_sp$.is_target_row, , drop = FALSE]
+      tgt_sp <- tgt_sp[order(tgt_sp$.target_row_id), , drop = FALSE]
+      sp_cols <- c(
+        "prior_dec_bv_pg", "prior_dec_cv_pg", "prior_halo_bv_vs_cv", "prev1_bv_pg",
+        "szn_games_prior", "std_cv_eb", "std_cv_sum_log",
+        "std_sc_pg", "std_disp_pg", "std_cl_pg",
+        "team_star_rank_inv", "match_star_rank_inv"
+      )
+      for (cc in sp_cols) feat_df[[cc]] <- tgt_sp[[cc]]
+    } else {
+      feat_df <- add_pl_star_prominence_features(feat_df, holdout_seasons = target_seasons)
+    }
+  } else {
+    feat_df <- add_pl_star_prominence_features(feat_df, holdout_seasons = target_seasons)
+  }
+
+  # Stage 1: Within-Match Plackett-Luce (PL-v2)
+  P_pl <- NULL
+  sc_pl <- NULL
+  P_3head <- NULL
+  if (!is.null(pl_model)) {
+    pl_out <- predict_pl_probabilities(pl_model, feat_df, return_scores = TRUE)
+    P_pl <- pl_out$probs
+    sc_pl <- pl_out$scores
+    w3 <- as.numeric(weights_3head)
+    if (length(w3) != 3L || any(!is.finite(w3)) || sum(w3) <= 0) {
+      w3 <- c(0.45, 0.30, 0.25)
+    }
+    w3 <- w3 / sum(w3)
+    P_3h_raw <- w3[1] * P_xgb + w3[2] * P_gam + w3[3] * P_pl
+    P_3head <- normalize_probability_matrix(
+      P_3h_raw, feat_df$match_id, max_votes_per_match = 6, verbose = FALSE
+    )$normalized_probabilities
+    colnames(P_3head) <- paste0("ensemble_prob_", 0:3)
+  }
+
+  # Stage 2: Stacked Within-Match Meta-PL+AFLCA_BOTH (with graceful AFLCA fallback)
+  P_meta <- NULL
+  head_used <- NULL
+  if (!is.null(meta_pl_model) && !is.null(P_pl)) {
+    meta_in <- feat_df
+    meta_in$xgboost_prob_0 <- P_xgb[, 1]
+    meta_in$xgboost_prob_1 <- P_xgb[, 2]
+    meta_in$xgboost_prob_2 <- P_xgb[, 3]
+    meta_in$xgboost_prob_3 <- P_xgb[, 4]
+    meta_in$gam_prob_0     <- P_gam[, 1]
+    meta_in$gam_prob_1     <- P_gam[, 2]
+    meta_in$gam_prob_2     <- P_gam[, 3]
+    meta_in$gam_prob_3     <- P_gam[, 4]
+    meta_in$pl_prob_0      <- P_pl[, 1]
+    meta_in$pl_prob_1      <- P_pl[, 2]
+    meta_in$pl_prob_2      <- P_pl[, 3]
+    meta_in$pl_prob_3      <- P_pl[, 4]
+    meta_in$pl_score       <- sc_pl
+
+    P_meta <- predict_meta_pl_probabilities(meta_pl_model, meta_in)
+
+    if (n_aflca_matches < n_matches) {
+      if (!is.null(meta_pl_fallback_model)) {
+        P_fb <- predict_meta_pl_probabilities(meta_pl_fallback_model, meta_in)
+        P_meta[!row_has_aflca, ] <- P_fb[!row_has_aflca, , drop = FALSE]
+        head_used <- if (n_aflca_matches == 0L) {
+          "meta_pl_no_aflca_fallback"
+        } else {
+          "meta_pl_aflca_both_partial_fallback"
+        }
+      } else {
+        head_used <- if (n_aflca_matches == 0L) {
+          "meta_pl_aflca_both_graceful_no_aflca"
+        } else {
+          "meta_pl_aflca_both_partial_aflca"
+        }
+      }
+    } else {
+      head_used <- "meta_pl_aflca_both"
+    }
+
+    P_ens <- P_meta
+    colnames(P_ens) <- paste0("ensemble_prob_", 0:3)
+  } else if (!is.null(P_3head)) {
+    P_ens <- P_3head
+    head_used <- "3head_pl_v2_fallback"
+  } else {
+    w2 <- as.numeric(weights_2head)
+    if (length(w2) != 2L || any(!is.finite(w2)) || sum(w2) <= 0) {
+      w2 <- c(0.50, 0.50)
+    }
+    w2 <- w2 / sum(w2)
+    P_2h_raw <- w2[1] * P_xgb + w2[2] * P_gam
+    P_ens <- normalize_probability_matrix(
+      P_2h_raw, feat_df$match_id, max_votes_per_match = 6, verbose = FALSE
+    )$normalized_probabilities
+    colnames(P_ens) <- paste0("ensemble_prob_", 0:3)
+    head_used <- "2head_gam_xgb_fallback"
+  }
+
+  # Final numerical guard: guarantee exact row-simplex and 6 votes/match
+  ev <- as.numeric(P_ens %*% c(0, 1, 2, 3))
+  row_err <- max(abs(rowSums(P_ens) - 1))
+  match_err <- max(abs(tapply(ev, feat_df$match_id, sum) - 6))
+  if (row_err > 1e-6 || match_err > 1e-4) {
+    P_ens <- normalize_probability_matrix(
+      P_ens, feat_df$match_id, max_votes_per_match = 6, verbose = FALSE
+    )$normalized_probabilities
+    colnames(P_ens) <- paste0("ensemble_prob_", 0:3)
+    ev <- as.numeric(P_ens %*% c(0, 1, 2, 3))
+  }
+
+  if (isTRUE(verbose)) {
+    cat(sprintf(
+      "Meta-PL live head: %s | model_version=%s | AFLCA coverage=%d/%d matches (%.1f%%)\n",
+      head_used, model_version, n_aflca_matches, n_matches, 100 * aflca_coverage
+    ))
+  }
+
+  list(
+    ensemble_probs          = P_ens,
+    pl_probs                = P_pl,
+    meta_pl_probs           = P_meta,
+    blend_3head_probs       = P_3head,
+    expected_votes          = ev,
+    model_version           = as.character(model_version),
+    head_used               = head_used,
+    aflca_coverage          = aflca_coverage,
+    aflca_available_matches = as.integer(n_aflca_matches),
+    total_matches           = as.integer(n_matches)
+  )
 }

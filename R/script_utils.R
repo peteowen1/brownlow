@@ -201,38 +201,81 @@ load_trained_models <- function(verbose = TRUE) {
     stop("No GAM model found. Run 04_gam_model.R first.")
   }
   
-  # Load ensemble weights from results
+  # Load optional Within-Match Plackett-Luce (PL-v2) and Stage-2 Meta-PL+AFLCA_BOTH models
+  pl_file <- "models/plackett_luce_production_model.rds"
+  pl_model <- if (file.exists(pl_file)) readRDS(pl_file) else NULL
+
+  meta_pl_file <- "models/meta_pl_production_model.rds"
+  meta_pl_model <- if (file.exists(meta_pl_file)) readRDS(meta_pl_file) else NULL
+
+  meta_pl_fb_file <- "models/meta_pl_no_aflca_production_model.rds"
+  meta_pl_fallback_model <- if (file.exists(meta_pl_fb_file)) readRDS(meta_pl_fb_file) else NULL
+
+  # Load ensemble weights from results (preferring 3-head walk-forward weights when available)
   ensemble_weights <- NULL
+  ensemble_results <- NULL
   if (file.exists("results/ensemble_results.rds")) {
     ensemble_results <- readRDS("results/ensemble_results.rds")
     ensemble_weights <- ensemble_results$model_weights
   }
-  
+
+  weights_3head <- NULL
+  wf3_file <- "models/ensemble_weight_3head_walkforward.rds"
+  if (file.exists(wf3_file)) {
+    wf3 <- readRDS(wf3_file)
+    if (!is.null(wf3$xgb_weight) && !is.null(wf3$gam_weight) && !is.null(wf3$pl_weight)) {
+      weights_3head <- c(XGBoost = wf3$xgb_weight, GAM = wf3$gam_weight, PlackettLuce = wf3$pl_weight)
+    }
+  }
+
   if (verbose) {
     cat(sprintf("SUCCESS Models loaded: XGB (%s), GAM (%s)", xgb_source, gam_source))
-    if (!is.null(ensemble_weights)) {
+    if (!is.null(pl_model)) cat(", PL-v2 (production)")
+    if (!is.null(meta_pl_model)) {
+      cat(sprintf(", Meta-PL+AFLCA_%s (production)", toupper(meta_pl_model$prominence_mode)))
+    }
+    if (!is.null(weights_3head)) {
+      cat(sprintf(". 3-head: %.0f%% XGB / %.0f%% GAM / %.0f%% PL\n",
+                  weights_3head[1] * 100, weights_3head[2] * 100, weights_3head[3] * 100))
+    } else if (!is.null(ensemble_weights)) {
       cat(sprintf(". Ensemble: %.0f%% XGB, %.0f%% GAM\n", ensemble_weights[1]*100, ensemble_weights[2]*100))
     } else {
       cat(". No ensemble weights found\n")
     }
   }
-  
+
   # Create ensemble model object if weights are available
   ensemble_model <- NULL
-  if (!is.null(ensemble_weights)) {
+  if (!is.null(ensemble_weights) || !is.null(weights_3head) || !is.null(meta_pl_model)) {
     ensemble_model <- list(
       weights = ensemble_weights,
+      weights_3head = weights_3head,
       xgboost_model = xgb_model,
       gam_model = gam_model,
-      ensemble_results = ensemble_results
+      pl_model = pl_model,
+      meta_pl_model = meta_pl_model,
+      meta_pl_fallback_model = meta_pl_fallback_model,
+      ensemble_results = ensemble_results,
+      model_version = BROWNLOW_MODEL_VERSION
     )
   }
 
   return(list(
     xgboost = xgb_model,
     gam = gam_model,
+    plackett_luce = pl_model,
+    meta_pl = meta_pl_model,
+    meta_pl_fallback = meta_pl_fallback_model,
     ensemble = ensemble_model,
-    model_sources = list(xgb = xgb_source, gam = gam_source)
+    ensemble_weights = ensemble_weights,
+    weights_3head = weights_3head,
+    model_version = BROWNLOW_MODEL_VERSION,
+    model_sources = list(
+      xgb = xgb_source,
+      gam = gam_source,
+      pl = if (!is.null(pl_model)) "production" else "absent",
+      meta_pl = if (!is.null(meta_pl_model)) "production" else "absent"
+    )
   ))
 }
 
@@ -294,16 +337,33 @@ load_season_data <- function(target_season, prediction_type = "historical", verb
 
 #' Generate Model Predictions
 #'
-#' Generate predictions from trained models with proper error handling
+#' Generate predictions from trained models with proper error handling.
+#' When `PL` (`plackett_luce`) and `meta_pl` (`Meta-PL+AFLCA_BOTH`) models are
+#' available and `use_meta_pl = TRUE`, routes ensemble predictions through
+#' [predict_brownlow_meta_pl_live()] with graceful fallback if AFLCA votes are
+#' absent for any round, and stamps `model_version`.
 #'
 #' @param prediction_data Data frame with features
 #' @param trained_models List with trained models
 #' @param feature_cols Character vector of feature column names
 #' @param verbose Logical whether to show progress
+#' @param prior_history Optional prior-season data frame (`season < target`) for
+#'   causal star-prominence & prior-halo features
+#' @param aflca_votes Optional weekly AFLCA Coaches' Votes tibble
+#' @param use_meta_pl Logical; if `TRUE` (default), use promoted
+#'   `Meta-PL+AFLCA_BOTH` when `meta_pl` / `plackett_luce` models are provided
+#' @param model_version Character version tag (default [BROWNLOW_MODEL_VERSION])
 #'
-#' @return List with predictions
+#' @return List with probability matrices and model lineage metadata
 #' @export
-generate_model_predictions <- function(prediction_data, trained_models, feature_cols, verbose = TRUE) {
+generate_model_predictions <- function(prediction_data,
+                                       trained_models,
+                                       feature_cols,
+                                       verbose = TRUE,
+                                       prior_history = NULL,
+                                       aflca_votes = NULL,
+                                       use_meta_pl = TRUE,
+                                       model_version = BROWNLOW_MODEL_VERSION) {
   
   n_obs <- nrow(prediction_data)
   results <- list()
@@ -334,20 +394,51 @@ generate_model_predictions <- function(prediction_data, trained_models, feature_
   }, error = function(e) {
     stop(sprintf("GAM prediction failed: %s\nThis usually means missing factor levels or incompatible data structure.\nPlease retrain using: source('04_gam_model.R')", e$message))
   })
-  
-  # Create ensemble
-  if (!is.null(trained_models$ensemble_weights)) {
-    weights <- trained_models$ensemble_weights
-    results$ensemble_probs <- weights[1] * results$xgboost_probs + weights[2] * results$gam_probs
-  } else {
-    results$ensemble_probs <- 0.5 * results$xgboost_probs + 0.5 * results$gam_probs
-  }
-  
-  # Normalize probabilities
+
+  # Normalize base probabilities before blending / Stage-2 Meta-PL
   results$xgboost_probs <- normalize_probabilities(results$xgboost_probs)
-  results$gam_probs <- normalize_probabilities(results$gam_probs)  
-  results$ensemble_probs <- normalize_probabilities(results$ensemble_probs)
-  
+  results$gam_probs <- normalize_probabilities(results$gam_probs)
+
+  # Resolve optional PL-v2 and Meta-PL+AFLCA_BOTH models + weights
+  pl_mod <- trained_models$PL %||% trained_models$plackett_luce %||% trained_models$ensemble$pl_model
+  meta_mod <- trained_models$meta_pl %||% trained_models$ensemble$meta_pl_model
+  meta_fb <- trained_models$meta_pl_fallback %||% trained_models$ensemble$meta_pl_fallback_model
+  w3 <- trained_models$weights_3head %||% trained_models$ensemble$weights_3head %||% c(0.45, 0.30, 0.25)
+  w2 <- trained_models$ensemble_weights %||% trained_models$ensemble$weights %||% c(0.50, 0.50)
+
+  if (isTRUE(use_meta_pl) && (!is.null(meta_mod) || !is.null(pl_mod))) {
+    live_meta <- predict_brownlow_meta_pl_live(
+      prediction_data = prediction_data,
+      xgboost_probs = results$xgboost_probs,
+      gam_probs = results$gam_probs,
+      pl_model = pl_mod,
+      meta_pl_model = meta_mod,
+      meta_pl_fallback_model = meta_fb,
+      weights_3head = w3,
+      weights_2head = w2,
+      aflca_votes = aflca_votes,
+      prior_history = prior_history,
+      model_version = model_version,
+      verbose = verbose
+    )
+    results$pl_probs <- live_meta$pl_probs
+    results$meta_pl_probs <- live_meta$meta_pl_probs
+    results$blend_3head_probs <- live_meta$blend_3head_probs
+    results$ensemble_probs <- live_meta$ensemble_probs
+    results$model_version <- live_meta$model_version
+    results$head_used <- live_meta$head_used
+    results$aflca_coverage <- live_meta$aflca_coverage
+    results$aflca_available_matches <- live_meta$aflca_available_matches
+    results$total_matches <- live_meta$total_matches
+  } else {
+    results$ensemble_probs <- normalize_probabilities(
+      w2[1] * results$xgboost_probs + w2[2] * results$gam_probs
+    )
+    results$model_version <- "brownlow_2head_gam_xgb_fallback"
+    results$head_used <- "2head_gam_xgb_fallback"
+    results$aflca_coverage <- NA_real_
+  }
+
   return(results)
 }
 

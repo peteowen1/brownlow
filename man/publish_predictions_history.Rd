@@ -7,7 +7,7 @@
 publish_predictions_history(
   predictions,
   verse = "brownlow",
-  model_version = as.character(utils::packageVersion("brownlow")),
+  model_version = BROWNLOW_MODEL_VERSION,
   dir = "results/predictions_history",
   upload = TRUE,
   repo = "peteowen1/brownlow",
