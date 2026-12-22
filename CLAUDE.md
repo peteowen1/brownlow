@@ -7,7 +7,7 @@ See `ARCHITECTURE.md` for function reference, design patterns, and competition d
 ## Core Commands
 
 ```r
-devtools::load_all()  # Load package functions (NEVER use source() or library() for R/ functions)
+devtools::load_all()  # Load package functions; do not source() or library() the R/ functions
 ```
 
 ### Analysis Pipeline (Run in Order)
@@ -64,9 +64,9 @@ What to do:
   mistake as optimising classification accuracy.
 - Calibration remains worth checking as a diagnostic. It is not the objective.
 
-### Time-Aware Validation (CRITICAL)
+### Time-aware validation
 - Train on historical seasons up to cutoff, validate on next season, test on most recent 2
-- **Never** randomly shuffle time-series data or train on future data
+- Never randomly shuffle time-series data or train on future data
 - Perfect performance (AUC = 1.0) = data leakage
 
 ### Data Leakage Prevention
@@ -80,18 +80,10 @@ games_since_last_vote = calculate_using_lag(dplyr::lag(brownlow_votes, default =
 All rolling/cumulative features must use `dplyr::lag(default = 0)` to exclude current observations.
 
 ### Analysis Scripts (01-08)
-- **NO function definitions** — all functions belong in `R/` directory
-- **NO complex logic blocks** — >5-10 lines of processing → make it a function
+- No function definitions: all functions belong in `R/`
+- No complex logic blocks: more than 5-10 lines of processing becomes a function
 - **Target**: 50-100 lines per script, calling utility functions from `R/`
 - Use `library()` calls only here (never in `R/` files — use `pkg::fn()` there)
-
-### File Organization
-- `R/` — Package functions (exported, use `pkg::fn()` syntax)
-- `01_*` to `08_*` — Pipeline scripts (run in sequence)
-- `data/processed/` — Cached intermediates
-- `models/` — Trained model objects
-- `results/` — Predictions and metrics
-- `submissions/` — Competition files
 
 ## Simplicity Rules
 
