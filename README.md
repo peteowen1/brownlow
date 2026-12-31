@@ -1,4 +1,4 @@
-# Brownlow Medal Prediction Package
+# Brownlow Medal Prediction Package <img src="man/figures/logo.png" align="right" height="139" alt="brownlow hex logo" />
 
 This R package provides a comprehensive framework for predicting AFL Brownlow Medal votes using machine learning and statistical modeling techniques. It was designed specifically for the [Betfair Brownlow Datathon competition](https://betfair-datascientists.github.io/modelling/brownlowDatathon/).
 
